@@ -1,8 +1,8 @@
 # LiteLLM X Server Config
 
-Single-stack Docker Swarm manifests and LiteLLM management scripts for the `llmproxy` stack (`llmproxy-data` PostgreSQL + `llmproxy` LiteLLM, CLIProxyAPI, and Usage Keeper).
+Single-stack Docker Swarm manifests and management scripts for the `llmproxy` stack (`llmproxy-data` PostgreSQL + `llmproxy` LiteLLM, CLIProxyAPI, and Usage Keeper).
 
-This repository stops at **offline build/validation and LiteLLM API operations**. Server provisioning, shared base stacks (`traefik`, `portainer`, `vault`, `monitoring`, `backup`), and stack deployment (via SSH or Portainer) live in [`lean-server-base`](https://github.com/tamntlib/lean-server-base).
+This repository stops at **offline build/validation and LiteLLM / CLIProxyAPI Management API operations**. Server provisioning, shared base stacks (`traefik`, `portainer`, `vault`, `monitoring`, `backup`), and stack deployment (via SSH or Portainer) live in [`lean-server-base`](https://github.com/tamntlib/lean-server-base).
 
 ## Repository layout
 
@@ -16,21 +16,28 @@ This repository stops at **offline build/validation and LiteLLM API operations**
 ├── .env.example                   # Stack environment template
 ├── configs/
 │   ├── litellm/
-│   │   ├── litellm.yaml           # Runtime LiteLLM proxy YAML mounted at /app/config.yaml
+│   │   ├── bootstrap.yaml         # Boot-only LiteLLM proxy YAML mounted at /app/config.yaml
 │   │   ├── tamntlib_hooks.py      # Runtime callback module mounted at /app/tamntlib_hooks.py
 │   │   ├── config.json            # Declarative models, variants, aliases, fallbacks, access groups
 │   │   ├── config.schema.json
 │   │   ├── key-limits.json        # Per-key limit overrides
 │   │   └── key-limits.schema.json
 │   └── cli-proxy-api/
-│       └── config.example.yaml    # Template for configs/cli-proxy-api/config.local.yaml
+│       ├── bootstrap.yaml         # Minimal boot-only CPA v8 YAML (0 secrets, first-boot copy)
+│       ├── config.yaml            # Declarative public CPA v8 config (aliases, plugins, overrides)
+│       └── config.local.example.yaml  # Template for machine-local secrets (`config.local.yaml`)
 ├── scripts/
 │   ├── build.sh                   # Offline Compose render + validation into build/
-│   ├── config_generate.py         # Generate resolved build/config.gen.json
-│   ├── config_sync.py             # Sync resolved config to LiteLLM management API
-│   ├── key_create.py              # Create LiteLLM user + API key
-│   ├── key_limits.py              # Bulk-apply key rate/budget limits
-│   └── refresh_model_config.py    # Refresh model catalog metadata
+│   ├── _lib/                      # Shared stdlib helpers (env, http, atomic_write, yaml_codec)
+│   ├── litellm/
+│   │   ├── config_generate.py     # Generate resolved build/config.gen.json
+│   │   ├── config_sync.py         # Sync resolved config to LiteLLM management API
+│   │   ├── key_create.py          # Create LiteLLM user + API key
+│   │   ├── key_limits.py          # Bulk-apply key rate/budget limits
+│   │   └── refresh_model_config.py  # Refresh model catalog metadata
+│   └── cli-proxy-api/
+│       ├── config_generate.py     # Merge config.yaml + config.local.yaml -> build/cli-proxy-api.gen.yaml
+│       └── config_sync.py         # Sync merged YAML via GET/PUT /v8/management/config.yaml (ETag/If-Match)
 ├── docs/
 │   └── litellm-upgrade-checklist.md
 └── tests/                         # Stdlib unittest suite (no third-party dependencies)
@@ -46,7 +53,7 @@ git clone https://github.com/tamntlib/LiteLLM-X-Server-Config.git custom/LiteLLM
 cd custom/LiteLLM-X-Server-Config
 
 cp .env.example .env
-cp configs/cli-proxy-api/config.example.yaml configs/cli-proxy-api/config.local.yaml
+cp configs/cli-proxy-api/config.local.example.yaml configs/cli-proxy-api/config.local.yaml
 chmod 600 .env configs/cli-proxy-api/config.local.yaml
 ```
 
@@ -67,10 +74,13 @@ chmod 600 llmproxy.local.yaml
 ./scripts/build.sh --no-local
 
 # Generate resolved LiteLLM JSON config into build/config.gen.json (mode 0600)
-python3 scripts/config_generate.py
+python3 scripts/litellm/config_generate.py
+
+# Generate merged CLIProxyAPI v8 YAML into build/cli-proxy-api.gen.yaml (mode 0600)
+python3 scripts/cli-proxy-api/config_generate.py
 ```
 
-`build.sh` and `config_generate.py` are offline/local steps and never modify the server.
+`build.sh` and both `config_generate.py` scripts are offline/local steps and never modify the server.
 
 ### 2. Deploy stacks (via `lean-server-base`)
 
@@ -129,30 +139,47 @@ Prerequisites on the Docker Swarm host (provided by `lean-server-base`):
 - External `monitoring` overlay network (owned by the `monitoring` stack).
 - `llmproxy-data` deployed before `llmproxy` (creates the internal `llmproxy` overlay network and PostgreSQL database).
 
-## LiteLLM management scripts
+## Management scripts (LiteLLM & CLIProxyAPI)
 
-All operational scripts use the Python 3.11+ standard library only (no `uv` or virtual environment required):
+All operational scripts use the Python 3.11+ standard library only (no `uv` or virtual environment required). Both services follow a unified bootstrap model: containers boot from minimal tracked `bootstrap.yaml` files (`configs/litellm/bootstrap.yaml` and `configs/cli-proxy-api/bootstrap.yaml`), and full runtime configuration is synced via each service's Management API.
+
+### LiteLLM (`scripts/litellm/`)
 
 ```bash
 # Generate resolved config (reads configs/litellm/config.json + optional config.local.json)
-python3 scripts/config_generate.py
+python3 scripts/litellm/config_generate.py
 
 # Validate config resolution without LiteLLM API writes
-python3 scripts/config_sync.py --dry-run
+python3 scripts/litellm/config_sync.py --dry-run
 
 # Synchronize selected sections or full configuration
-python3 scripts/config_sync.py --only aliases,fallbacks
-python3 scripts/config_sync.py --force --prune
+python3 scripts/litellm/config_sync.py --only aliases,fallbacks
+python3 scripts/litellm/config_sync.py --force --prune
 
 # Create a user and API key (defaults: General access group, 100 RPM, $700 / 7d)
-python3 scripts/key_create.py user@example.com
+python3 scripts/litellm/key_create.py user@example.com
 
 # Preview or apply key limits (reads configs/litellm/key-limits.json + optional key-limits.local.json)
-python3 scripts/key_limits.py --dry-run
-python3 scripts/key_limits.py
+python3 scripts/litellm/key_limits.py --dry-run
+python3 scripts/litellm/key_limits.py
 ```
 
-`config_sync.py --dry-run` validates configuration resolution only; it does not read live LiteLLM inventory or preview a prune plan. Sync failures are fail-closed and return non-zero.
+`scripts/litellm/config_sync.py --dry-run` validates configuration resolution only; it does not read live LiteLLM inventory or preview a prune plan. Sync failures are fail-closed and return non-zero.
+
+### CLIProxyAPI (`scripts/cli-proxy-api/`)
+
+```bash
+# Generate merged v8 YAML (reads configs/cli-proxy-api/config.yaml + optional config.local.yaml)
+python3 scripts/cli-proxy-api/config_generate.py
+
+# Read live CPA config via GET /v8/management/config.yaml and print redacted semantic diff
+python3 scripts/cli-proxy-api/config_sync.py --dry-run --check-plugins
+
+# Apply merged YAML via PUT /v8/management/config.yaml with ETag/If-Match lock + readback check
+python3 scripts/cli-proxy-api/config_sync.py --check-plugins
+```
+
+On first boot of a fresh volume, `cli-proxy-api` copies `configs/cli-proxy-api/bootstrap.yaml` (0 secrets) and accepts `MANAGEMENT_PASSWORD` (`CLI_PROXY_API_MANAGEMENT_KEY` from `.env`) so `scripts/cli-proxy-api/config_sync.py` can push the complete configuration immediately.
 
 See [LiteLLM upgrade checklist](docs/litellm-upgrade-checklist.md) for upstream LiteLLM release verification, hook invariants, and rollback procedures.
 
@@ -165,7 +192,7 @@ All local/secret files follow `*.local.*` or `.env` and are ignored by Git (keep
 - `configs/litellm/config.local.json`
 - `configs/litellm/key-limits.local.json`
 - `configs/cli-proxy-api/config.local.yaml`
-- `build/` (generated manifests and `build/config.gen.json`, written mode `0600`)
+- `build/` (generated manifests, `build/config.gen.json`, and `build/cli-proxy-api.gen.yaml`, written mode `0600`)
 
 ## Verification
 

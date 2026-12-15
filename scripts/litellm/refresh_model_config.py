@@ -671,7 +671,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--config", type=Path,
-        default=Path(__file__).resolve().parents[1] / "configs/litellm/config.json",
+        default=Path(__file__).resolve().parents[2] / "configs/litellm/config.json",
         help="Source config.json (default: configs/litellm/config.json)",
     )
     parser.add_argument(
@@ -687,7 +687,7 @@ def main(argv=None):
     mode.add_argument("--dry-run", action="store_true", help="Preview only (the default)")
     args = parser.parse_args(argv)
     # Reuse the repository's symlink-safe atomic writer; no third-party packages.
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     from scripts._lib.atomic_write import write_private_text
 
     try:

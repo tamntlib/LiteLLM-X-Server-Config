@@ -22,13 +22,24 @@ class StackManifestContractTest(unittest.TestCase):
             "configs.env",
             ".env.example",
             "scripts/build.sh",
-            "configs/litellm/litellm.yaml",
+            "scripts/_lib/yaml_codec.py",
+            "scripts/_lib/cli_proxy_api.py",
+            "scripts/litellm/config_generate.py",
+            "scripts/litellm/config_sync.py",
+            "scripts/litellm/key_create.py",
+            "scripts/litellm/key_limits.py",
+            "scripts/litellm/refresh_model_config.py",
+            "scripts/cli-proxy-api/config_generate.py",
+            "scripts/cli-proxy-api/config_sync.py",
+            "configs/litellm/bootstrap.yaml",
             "configs/litellm/tamntlib_hooks.py",
             "configs/litellm/config.json",
             "configs/litellm/config.schema.json",
             "configs/litellm/key-limits.json",
             "configs/litellm/key-limits.schema.json",
-            "configs/cli-proxy-api/config.example.yaml",
+            "configs/cli-proxy-api/bootstrap.yaml",
+            "configs/cli-proxy-api/config.yaml",
+            "configs/cli-proxy-api/config.local.example.yaml",
         )
         for rel in required:
             with self.subTest(path=rel):
@@ -69,8 +80,8 @@ class StackManifestContractTest(unittest.TestCase):
         for env_var, (base_name, rel_path) in entries.items():
             with self.subTest(env_var=env_var):
                 self.assertIn(f"${{{env_var}:-{base_name}}}", yaml_text)
-                if ".local." not in rel_path:
-                    self.assertTrue((ROOT / rel_path).is_file(), f"Missing config source: {rel_path}")
+                self.assertNotIn(".local.", rel_path, f"Public configs.env must reference tracked bootstrap file: {rel_path}")
+                self.assertTrue((ROOT / rel_path).is_file(), f"Missing config source: {rel_path}")
 
     def test_stack_manifests_omit_retired_headroom_service(self):
         for rel in ("llmproxy-data.yaml", "llmproxy.yaml", "llmproxy.local.example.yaml", ".env.example"):
@@ -103,6 +114,11 @@ class StackManifestContractTest(unittest.TestCase):
         yaml_text = (ROOT / "llmproxy.yaml").read_text(encoding="utf-8")
         for service in ("litellm:", "cli-proxy-api:", "cli-proxy-api-usage:"):
             self.assertIn(f"  {service}", yaml_text)
+        self.assertEqual(
+            yaml_text.count("MANAGEMENT_PASSWORD: ${CLI_PROXY_API_MANAGEMENT_KEY:-}"),
+            1,
+            "MANAGEMENT_PASSWORD must be declared on cli-proxy-api only",
+        )
         data_text = (ROOT / "llmproxy-data.yaml").read_text(encoding="utf-8")
         self.assertIn("  db:", data_text)
         self.assertIn("bakabel.type: postgres", data_text)
@@ -123,6 +139,7 @@ class StackManifestContractTest(unittest.TestCase):
             "config.local.json",
             "key-limits.local.json",
             "config.local.yaml",
+            "config.local.example.yaml",
         }
         doc_files = [ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md"))]
         pattern = re.compile(r"\b[A-Za-z0-9_.-]+\.local\.[A-Za-z0-9_.-]+\b")

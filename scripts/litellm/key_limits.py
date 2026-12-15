@@ -12,7 +12,7 @@ import urllib.parse
 from collections.abc import Callable
 from pathlib import Path
 
-_REPO_ROOT_BOOT = Path(__file__).resolve().parents[1]
+_REPO_ROOT_BOOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT_BOOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT_BOOT))
 

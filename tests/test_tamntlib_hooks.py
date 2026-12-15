@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 HOOKS_PATH = ROOT / "configs" / "litellm" / "tamntlib_hooks.py"
-LITELLM_YAML_PATH = ROOT / "configs" / "litellm" / "litellm.yaml"
+LITELLM_YAML_PATH = ROOT / "configs" / "litellm" / "bootstrap.yaml"
 CONFIGS_ENV_PATH = ROOT / "configs.env"
 COMPOSE_YAML_PATH = ROOT / "llmproxy.yaml"
 

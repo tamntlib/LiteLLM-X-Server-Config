@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from scripts import config_sync as sync
+from scripts.litellm import config_sync as sync
 
 
 class CredentialReadbackTest(unittest.IsolatedAsyncioTestCase):

@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts._lib import CommandError
-from scripts import key_limits as update_api_key_limits
+from scripts.litellm import key_limits as update_api_key_limits
 
 
 DUMMY_MANAGEMENT_ENV = {

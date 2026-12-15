@@ -14,8 +14,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts._lib import CommandError
-from scripts import config_generate as generator
-from scripts import config_sync as syncer
+from scripts.litellm import config_generate as generator
+from scripts.litellm import config_sync as syncer
 
 
 def _http_error(code: int, reason: str, body: str) -> urllib.error.HTTPError:

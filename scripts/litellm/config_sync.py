@@ -33,7 +33,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-_REPO_ROOT_BOOT = Path(__file__).resolve().parents[1]
+_REPO_ROOT_BOOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT_BOOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT_BOOT))
 
@@ -46,7 +46,7 @@ from scripts._lib.http import (
     read_http_error_body,
     request_json,
 )
-from scripts.config_generate import (
+from scripts.litellm.config_generate import (
     ACCESS_GROUP_ALLOWED_FIELDS,
     DEFAULT_CONFIG_FILE,
     ModelDiscoveryError,
@@ -68,7 +68,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 def _get_api_key() -> str:
     return os.environ.get("LITELLM_API_KEY", "")

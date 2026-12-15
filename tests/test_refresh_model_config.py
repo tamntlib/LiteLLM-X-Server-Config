@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, urlparse
 import unittest
 from unittest.mock import patch
 
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "refresh_model_config.py"
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "litellm" / "refresh_model_config.py"
 
 
 def updater():
@@ -143,7 +143,7 @@ class UpdateClaudeAliasesTest(unittest.TestCase):
 
     def test_repository_config_preserves_all_route_values_and_unrelated_sections(self):
         module = updater()
-        config = SCRIPT.parents[1] / "configs/litellm/config.json"
+        config = SCRIPT.parents[2] / "configs/litellm/config.json"
         text = config.read_text()
         before = json.loads(text)
         latest = {"fable": "claude-fable-6-0", "opus": "claude-opus-6-0",
@@ -449,7 +449,7 @@ class UpdateGPTAliasesTest(unittest.TestCase):
 
     def test_gpt_repository_aliases_and_collision_detection(self):
         module = updater()
-        config = SCRIPT.parents[1] / "configs/litellm/config.json"
+        config = SCRIPT.parents[2] / "configs/litellm/config.json"
         text = config.read_text()
         # Synthetic future catalogue fixture, not a claim of live availability.
         latest = {

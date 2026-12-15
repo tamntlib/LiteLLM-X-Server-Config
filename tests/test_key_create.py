@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from scripts._lib import CommandError
-from scripts import key_create as key_create_module
+from scripts.litellm import key_create as key_create_module
 
 
 CREDENTIALS = {"base_url": "http://litellm.test", "api_key": "dummy"}

@@ -12,9 +12,9 @@ from scripts._lib import CommandError
 
 class SyncBackendContractTest(unittest.IsolatedAsyncioTestCase):
     async def test_explicit_options_resolve_custom_config_without_api_calls(self):
-        backend_path = Path(__file__).resolve().parents[1] / "scripts" / "config_sync.py"
-        self.assertTrue(backend_path.is_file(), "Sync backend must live under scripts")
-        backend = importlib.import_module("scripts.config_sync")
+        backend_path = Path(__file__).resolve().parents[1] / "scripts" / "litellm" / "config_sync.py"
+        self.assertTrue(backend_path.is_file(), "Sync backend must live under scripts/litellm")
+        backend = importlib.import_module("scripts.litellm.config_sync")
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             config_path = root / "config.json"
@@ -43,7 +43,7 @@ class ConfigModuleTestMixin:
             "LITELLM_BASE_URL": "http://litellm.test",
         }
         with patch.dict(os.environ, env):
-            cls.config_module = importlib.import_module("scripts.config_sync")
+            cls.config_module = importlib.import_module("scripts.litellm.config_sync")
 
 
 class AliasSyncTest(ConfigModuleTestMixin, unittest.TestCase):

@@ -2,7 +2,7 @@
 import unittest
 from unittest.mock import patch
 
-from scripts import config_sync as sync
+from scripts.litellm import config_sync as sync
 
 
 class SyncCompatibilityTest(unittest.IsolatedAsyncioTestCase):

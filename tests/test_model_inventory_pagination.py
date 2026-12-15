@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts._lib import CommandError
-from scripts import config_sync as sync
+from scripts.litellm import config_sync as sync
 
 
 class ModelInventoryPaginationTest(unittest.TestCase):

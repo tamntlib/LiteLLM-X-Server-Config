@@ -10,7 +10,7 @@ Authoring or reading this checklist does not grant execution, sync, or deploymen
 
 LiteLLM runs the official upstream image directly with no fork, custom image build, or ingress sidecar. All custom proxy behavior lives in `configs/litellm/tamntlib_hooks.py`, mounted into the container at `/app/tamntlib_hooks.py` via the content-addressed Docker config `llmproxy_litellm-hooks-py-<12-hex-sha256>`.
 
-### Callback order (`configs/litellm/litellm.yaml`)
+### Callback order (`configs/litellm/bootstrap.yaml`)
 
 Keep the callback order below intact. Moving a hook changes policy enforcement and fallback behavior.
 
@@ -29,11 +29,11 @@ Retired legacy components that must remain absent:
 - No cross-protocol aliases (`openai/claude-*` or `anthropic/gpt-*`).
 - No `tool-schema-repair` plugin on CLIProxyAPI.
 
-### Router cooldown configuration (`configs/litellm/litellm.yaml`)
+### Router cooldown configuration (`configs/litellm/bootstrap.yaml`)
 
-- `router_settings.disable_cooldowns: true` must stay in `configs/litellm/litellm.yaml`, not only in the database (`POST /config/update`).
+- `router_settings.disable_cooldowns: true` must stay in `configs/litellm/bootstrap.yaml`, not only in the database (`POST /config/update`).
 - In LiteLLM `v1.113.x` (verified through `v1.113.4`), `proxy_config.load_config()` builds `litellm.Router.from_config(...)` before `prisma_client` connects, and `disable_cooldowns` is outside `RUNTIME_UPDATABLE_ROUTER_SETTINGS`. A DB-only `disable_cooldowns: true` therefore shows up in `GET /router/settings` (`source: "db"`) but is silently ignored on startup and reloads, letting upstream `Retry-After` headers put deployments into multi-day cooldowns even when `cooldown_time: 0`.
-- Declaring `router_settings.disable_cooldowns: true` in `litellm.yaml` assigns `source: "config"` to `disable_cooldowns` alone, preserves DB ownership for all other `router_settings` (`model_group_alias`, `fallbacks`, `cooldown_time`), and remains compatible with `config_sync.py` (`SettingsStore.rejected_writes` permits same-value writes).
+- Declaring `router_settings.disable_cooldowns: true` in `bootstrap.yaml` assigns `source: "config"` to `disable_cooldowns` alone, preserves DB ownership for all other `router_settings` (`model_group_alias`, `fallbacks`, `cooldown_time`), and remains compatible with `scripts/litellm/config_sync.py` (`SettingsStore.rejected_writes` permits same-value writes).
 
 ### Model variants, vision routing, fallbacks, and access groups
 
@@ -99,8 +99,8 @@ Before touching production, verify that the candidate LiteLLM image preserves ev
 5. `AnthropicModelInfo._get_exact_model_capability` honors `supports_speed: true` on bare `a-*` keys under `LITELLM_DROP_PARAMS=True`, and `provider_specific_entry: {"fast": 2}` bills 2x on `/v1/messages` (stream and non-stream) while honoring `usage.speed: "standard"` downgrades.
 6. Native vision routing picks `order: 1` (`supports_vision: false`) for text and `order: 2` (`supports_vision: true`) for image inputs.
 7. Every `base_model` in `configs/litellm/config.json` exists in the candidate image's bundled price catalog.
-8. Management endpoints used by `scripts/config_sync.py` (`/model/info`, `/v1/access_group`, `/config/field/update`, `/config/field/info`, credentials, router settings) remain compatible.
-9. `ProxyConfig.load_config` with `prisma_client=None` boots `llm_router` with `disable_cooldowns=True` from `litellm.yaml`, retains it after DB `router_settings` are applied, and allows same-value `router_settings` updates from `scripts/config_sync.py`.
+8. Management endpoints used by `scripts/litellm/config_sync.py` (`/model/info`, `/v1/access_group`, `/config/field/update`, `/config/field/info`, credentials, router settings) remain compatible.
+9. `ProxyConfig.load_config` with `prisma_client=None` boots `llm_router` with `disable_cooldowns=True` from `configs/litellm/bootstrap.yaml`, retains it after DB `router_settings` are applied, and allows same-value `router_settings` updates from `scripts/litellm/config_sync.py`.
 
 Run the runtime test suite inside the candidate image (rootless Docker maps container `--user 0:0` to the host caller UID so mode-`0600` files under `:ro` remain readable; on a rootful daemon use `--user "$(id -u):$(id -g)"` instead):
 
@@ -123,7 +123,8 @@ Also validate stack rendering and generated config on the repository checkout:
 
 ```bash
 ./scripts/build.sh
-python3 scripts/config_generate.py
+python3 scripts/litellm/config_generate.py
+python3 scripts/cli-proxy-api/config_generate.py
 ```
 
 ### Phase 2: Pre-upgrade backup and baseline snapshot
@@ -147,8 +148,9 @@ Before authorizing a live upgrade:
    - `GET $LITELLM_URL/health/readiness` -> `200` with `"db":"connected"`
    - `GET $LITELLM_URL/router/settings` -> `disable_cooldowns: true` with `source: "config"` (and DB-owned `model_group_alias`, `fallbacks`, `cooldown_time` intact)
 4. Sync configuration if desired state changed:
-   - Run `python3 scripts/config_sync.py --dry-run` first.
-   - Run `python3 scripts/config_sync.py` (with `--only` / `--force` / `--prune` only as planned), then run a non-force `python3 scripts/config_sync.py` and verify idempotency (`Created 0, Replaced 0, Deleted 0, Failed 0`).
+   - Run `python3 scripts/litellm/config_sync.py --dry-run` first.
+   - Run `python3 scripts/litellm/config_sync.py` (with `--only` / `--force` / `--prune` only as planned), then run a non-force `python3 scripts/litellm/config_sync.py` and verify idempotency (`Created 0, Replaced 0, Deleted 0, Failed 0`).
+   - If CLIProxyAPI config changed, preview with `python3 scripts/cli-proxy-api/config_sync.py --dry-run --check-plugins`, then apply with `python3 scripts/cli-proxy-api/config_sync.py --check-plugins`.
 
 ### Phase 4: Live smoke-test matrix and `LiteLLM_SpendLogs` verification
 

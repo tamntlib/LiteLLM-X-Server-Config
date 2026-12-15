@@ -6,8 +6,8 @@ import urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
-from scripts import config_generate as generator
-from scripts.config_generate import (
+from scripts.litellm import config_generate as generator
+from scripts.litellm.config_generate import (
     _resolve_alias_group,
     _fetch_anthropic_models,
     _fetch_gemini_models,
@@ -31,7 +31,7 @@ class RepositoryConfigTest(unittest.TestCase):
         )
         self.assertEqual(
             Path(generator.__file__),
-            generator.REPO_ROOT / "scripts" / "config_generate.py",
+            generator.REPO_ROOT / "scripts" / "litellm" / "config_generate.py",
         )
         self.assertEqual(
             generator.DEFAULT_OUTPUT_FILE,
@@ -1834,7 +1834,7 @@ class ExpandInterfaceVarsTest(unittest.TestCase):
 
 class ResolveFallbackBaseRefsTest(unittest.TestCase):
     def test_comma_separated_keys_are_expanded(self):
-        from scripts.config_generate import resolve_fallback_base_refs
+        from scripts.litellm.config_generate import resolve_fallback_base_refs
 
         base_fallbacks = [
             {

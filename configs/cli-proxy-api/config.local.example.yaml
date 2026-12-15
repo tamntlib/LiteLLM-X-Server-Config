@@ -1,0 +1,13 @@
+# Machine-local secrets and instance identity for CLIProxyAPI.
+# Copy to configs/cli-proxy-api/config.local.yaml (chmod 600) and fill real values.
+# Automatically deep-merged over configs/cli-proxy-api/config.yaml by
+# scripts/cli-proxy-api/config_generate.py and scripts/cli-proxy-api/config_sync.py.
+
+server:
+  server-id: "00000000-0000-0000-0000-000000000000"
+access:
+  api-keys:
+    - "replace-with-cpa-api-key"
+management:
+  # Plaintext password (CPA hashes to bcrypt on write) or existing bcrypt hash ($2a$/$2b$).
+  secret-key: "replace-with-management-secret-or-bcrypt-hash"

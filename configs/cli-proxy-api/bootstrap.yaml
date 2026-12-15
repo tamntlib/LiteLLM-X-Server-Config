@@ -1,0 +1,14 @@
+# Minimal boot-only CLIProxyAPI v8 config (0 secrets).
+# Mounted read-only at /CLIProxyAPI/config_ro/config.yaml and copied to
+# /CLIProxyAPI/config/config.yaml on first boot only.
+# Pair with MANAGEMENT_PASSWORD env var, then sync full configuration via:
+#   python3 scripts/cli-proxy-api/config_sync.py
+config-version: 8
+server:
+  port: 8317
+management:
+  allow-remote: true
+oauth:
+  auth-dir: "/CLIProxyAPI/auth"
+plugins:
+  dir: "/CLIProxyAPI/plugins"

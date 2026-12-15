@@ -11,7 +11,7 @@ import urllib.parse
 import re
 from pathlib import Path
 
-_REPO_ROOT_BOOT = Path(__file__).resolve().parents[1]
+_REPO_ROOT_BOOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT_BOOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT_BOOT))
 
@@ -33,7 +33,7 @@ class ModelDiscoveryError(ValueError):
 class DuplicateModelInventoryError(ModelDiscoveryError):
     """Raised when a discovery response repeats a model identifier."""
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[2]
 CONFIG_DIR = REPO_ROOT / "configs" / "litellm"
 DEFAULT_CONFIG_FILE = CONFIG_DIR / "config.json"
 DEFAULT_OUTPUT_FILE = Path("build/config.gen.json")

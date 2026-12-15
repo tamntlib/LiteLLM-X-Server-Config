@@ -3,7 +3,7 @@
 import unittest
 from unittest.mock import patch
 
-from scripts import config_generate as generator
+from scripts.litellm import config_generate as generator
 
 
 class ModelNamePrefixTest(unittest.TestCase):

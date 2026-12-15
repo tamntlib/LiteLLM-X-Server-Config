@@ -74,6 +74,7 @@ services:
         exec ./CLIProxyAPI --config /CLIProxyAPI/config/config.yaml
     environment:
       TZ: ${TZ:-UTC}
+      MANAGEMENT_PASSWORD: ${CLI_PROXY_API_MANAGEMENT_KEY:-}
     volumes:
       - cli-proxy-api-auth-data:/CLIProxyAPI/auth
       - cli-proxy-api-config-data:/CLIProxyAPI/config
