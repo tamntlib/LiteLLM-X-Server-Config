@@ -1,0 +1,24 @@
+# Python caches
+__pycache__/
+*.py[codz]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Environment & secrets
+.env*
+!.env.example
+
+# Machine-local overrides, private configs, and sandboxes
+*.local*
+!*.local.example.yaml
+*.local.example.yaml/
+
+# Generated build artifacts
+/build/
+/dist/
+llmproxy-backup
+.DS_Store

@@ -1,0 +1,52 @@
+# LLMProxy data stack: PostgreSQL 18 + internal `llmproxy` overlay network.
+# Deploy via lean-server-base: ./scripts/deploy-stack.sh custom/LiteLLM-X-Server-Config llmproxy-data
+
+services:
+  db:
+    image: postgres:18.7-alpine3.24
+    command:
+      - postgres
+      - -c
+      - tcp_keepalives_idle=300
+      - -c
+      - tcp_keepalives_interval=30
+      - -c
+      - tcp_keepalives_count=5
+    environment:
+      POSTGRES_USER: ${DB_USER:-app}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-app_db_PW@2018}
+      POSTGRES_DB: ${DB_NAME:-app}
+    volumes:
+      - db-data:/var/lib/postgresql
+    networks:
+      - internal
+      - monitoring
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-app} -d ${DB_NAME:-app} -p 5432"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    deploy:
+      replicas: 1
+      labels:
+        bakabel.type: postgres
+      update_config:
+        parallelism: 1
+        delay: 10s
+        order: stop-first
+        failure_action: rollback
+      rollback_config:
+        parallelism: 1
+        delay: 10s
+        order: stop-first
+
+volumes:
+  db-data:
+
+networks:
+  internal:
+    name: ${INTERNAL_NETWORK:-llmproxy}
+    internal: true
+  monitoring:
+    name: ${MONITORING_NETWORK:-monitoring}
+    external: true

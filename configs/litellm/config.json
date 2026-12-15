@@ -1,0 +1,80 @@
+{
+  "$schema": "./config.schema.json",
+  "providers": {
+    "cli-proxy-api": {
+      "api_base": "http://cli-proxy-api:8317",
+      "models_autofill_disabled": true,
+      "model_variants": {
+        "base": {
+          "": { "alias_suffix": "", "litellm_params": { "order": 1 }, "model_info": { "supports_vision": false } },
+          "-vision": { "model_names": "$base", "litellm_params": { "order": 2 }, "model_info": { "supports_vision": true } }
+        },
+        "tier": {
+          "$extends": "base",
+          "-fast": { "alias_suffix": "-fast", "litellm_params": { "order": 1 }, "model_info": { "supports_vision": false } },
+          "-vision-fast": { "model_names": "$base-fast", "litellm_params": { "order": 2 }, "model_info": { "supports_vision": true } }
+        },
+        "anthropic-tier": {
+          "$extends": "tier",
+          "-fast": { "litellm_params": { "speed": "fast" } },
+          "-vision-fast": { "litellm_params": { "speed": "fast" } }
+        },
+        "openai-tier": {
+          "$extends": "tier",
+          "-fast": { "litellm_params": { "service_tier": "priority" } },
+          "-vision-fast": { "litellm_params": { "service_tier": "priority" } }
+        }
+      },
+      "interfaces": {
+        "anthropic": {
+          "models": {
+            "a-fallback": { "variants": "base", "model_info": { "base_model": "anthropic/gpt-6.2-sol" } },
+            "a-0": { "variants": "anthropic-tier", "model_info": { "base_model": "anthropic/gpt-6.2-astra" }, "aliases": ["claude-fable-*", "claude-fable-5-2"] },
+            "a-1": { "variants": "anthropic-tier", "model_info": { "base_model": "anthropic/gpt-6.2-sol" }, "aliases": ["claude-*", "claude-opus-*", "claude-opus-5-5"] },
+            "a-2": { "variants": "anthropic-tier", "model_info": { "base_model": "anthropic/gpt-6.1-terra" }, "aliases": ["claude-sonnet-*", "claude-sonnet-5-5"] },
+            "a-3": { "variants": "anthropic-tier", "model_info": { "base_model": "anthropic/gpt-6-luna" }, "aliases": ["claude-haiku-*", "claude-haiku-5-5"] }
+          }
+        },
+        "openai": {
+          "models": {
+            "o-fallback": { "variants": "base", "model_info": { "base_model": "gpt-6.2-sol" } },
+            "o-0": { "variants": "openai-tier", "model_info": { "base_model": "gpt-6.2-astra" }, "aliases": ["gpt-*-astra", "gpt-6.2-astra"] },
+            "o-1": { "variants": "openai-tier", "model_info": { "base_model": "gpt-6.2-sol" }, "aliases": ["gpt-*", "gpt-*-sol", "gpt-6.2-sol"] },
+            "o-2": { "variants": "openai-tier", "model_info": { "base_model": "gpt-6.1-terra" }, "aliases": ["gpt-*-terra", "gpt-6.1-terra"] },
+            "o-3": { "variants": "openai-tier", "model_info": { "base_model": "gpt-6-luna" }, "aliases": ["gpt-*-luna", "gpt-6-luna"] },
+            "codex-auto-review": {},
+            "gpt-image-2.6-flare": { "aliases": ["gpt-image-*", "gpt-image-*-flare"] },
+            "gpt-image-2.6-sunburst": { "aliases": ["gpt-image-*-sunburst"] }
+          }
+        }
+      }
+    }
+  },
+  "public_model_hub": [],
+  "fallbacks": [
+    { "a-1,a-2,a-3,a-1-fast,a-2-fast,a-3-fast": ["a-fallback"] },
+    { "o-1,o-2,o-3,o-1-fast,o-2-fast,o-3-fast": ["o-fallback"] }
+  ],
+  "access_groups": {
+    "General": {
+      "description": "Default user access group",
+      "access_model_names": [
+        "claude-*",
+        "$aliases:claude-*",
+        "gpt-*",
+        "$aliases:gpt-*",
+        "gpt-image-2.6-flare",
+        "gpt-image-2.6-sunburst",
+        "codex-auto-review"
+      ]
+    }
+  },
+  "router_settings": {
+    "cooldown_time": 0,
+    "num_retries": 1,
+    "timeout": 600
+  },
+  "general_settings": {
+    "enforce_fallback_model_access": false
+  }
+}

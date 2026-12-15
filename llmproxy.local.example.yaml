@@ -1,0 +1,9 @@
+# Copy to llmproxy.local.yaml and customize machine-local overrides (gitignored).
+# lean-server-base/scripts/deploy-stack.sh automatically merges llmproxy.local.yaml.
+services:
+  litellm:
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 4G
