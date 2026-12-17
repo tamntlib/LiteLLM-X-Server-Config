@@ -29,7 +29,7 @@
         "anthropic": {
           "models": {
             "a-fallback": { "variants": "base", "model_info": { "base_model": "anthropic/gpt-6.2-sol" } },
-            "a-0": { "variants": "anthropic-tier", "model_info": { "base_model": "anthropic/gpt-6.2-astra" }, "aliases": ["claude-fable-*", "claude-fable-5-2"] },
+            "a-0": { "variants": "anthropic-tier", "model_info": { "base_model": "anthropic/gpt-6.3-astra" }, "aliases": ["claude-fable-*", "claude-fable-5-2"] },
             "a-1": { "variants": "anthropic-tier", "model_info": { "base_model": "anthropic/gpt-6.2-sol" }, "aliases": ["claude-*", "claude-opus-*", "claude-opus-5-5"] },
             "a-2": { "variants": "anthropic-tier", "model_info": { "base_model": "anthropic/gpt-6.1-terra" }, "aliases": ["claude-sonnet-*", "claude-sonnet-5-5"] },
             "a-3": { "variants": "anthropic-tier", "model_info": { "base_model": "anthropic/gpt-6-luna" }, "aliases": ["claude-haiku-*", "claude-haiku-5-5"] }
@@ -38,7 +38,7 @@
         "openai": {
           "models": {
             "o-fallback": { "variants": "base", "model_info": { "base_model": "gpt-6.2-sol" } },
-            "o-0": { "variants": "openai-tier", "model_info": { "base_model": "gpt-6.2-astra" }, "aliases": ["gpt-*-astra", "gpt-6.2-astra"] },
+            "o-0": { "variants": "openai-tier", "model_info": { "base_model": "gpt-6.3-astra" }, "aliases": ["gpt-*-astra", "gpt-6.3-astra"] },
             "o-1": { "variants": "openai-tier", "model_info": { "base_model": "gpt-6.2-sol" }, "aliases": ["gpt-*", "gpt-*-sol", "gpt-6.2-sol"] },
             "o-2": { "variants": "openai-tier", "model_info": { "base_model": "gpt-6.1-terra" }, "aliases": ["gpt-*-terra", "gpt-6.1-terra"] },
             "o-3": { "variants": "openai-tier", "model_info": { "base_model": "gpt-6-luna" }, "aliases": ["gpt-*-luna", "gpt-6-luna"] },
