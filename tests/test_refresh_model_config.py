@@ -12,14 +12,16 @@ from urllib.parse import parse_qs, urlparse
 import unittest
 from unittest.mock import patch
 
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "litellm" / "refresh_model_config.py"
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "refresh_model_config.py"
 
 
-def updater():
+def updater(*, isolate_default_policy=True):
     spec = importlib.util.spec_from_file_location("refresh_model_config", SCRIPT)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    if isolate_default_policy:
+        module.DEFAULT_POLICY_FILE = Path("/nonexistent-model-refresh-policy.json")
     return module
 
 
@@ -143,7 +145,7 @@ class UpdateClaudeAliasesTest(unittest.TestCase):
 
     def test_repository_config_preserves_all_route_values_and_unrelated_sections(self):
         module = updater()
-        config = SCRIPT.parents[2] / "configs/litellm/config.json"
+        config = SCRIPT.parents[1] / "configs/litellm/config.json"
         text = config.read_text()
         before = json.loads(text)
         latest = {"fable": "claude-fable-6-0", "opus": "claude-opus-6-0",
@@ -449,7 +451,7 @@ class UpdateGPTAliasesTest(unittest.TestCase):
 
     def test_gpt_repository_aliases_and_collision_detection(self):
         module = updater()
-        config = SCRIPT.parents[2] / "configs/litellm/config.json"
+        config = SCRIPT.parents[1] / "configs/litellm/config.json"
         text = config.read_text()
         # Synthetic future catalogue fixture, not a claim of live availability.
         latest = {
@@ -607,6 +609,446 @@ class UpdateGPTAliasesTest(unittest.TestCase):
         })
         self.assertEqual(requests[0].full_url, "https://api.openai.com/v1/models")
         self.assertEqual(requests[0].get_header("Authorization"), "Bearer test-key")
+
+
+class ModelRefreshPolicyAndCPATest(unittest.TestCase):
+    def test_tracked_default_policy_file_is_valid(self):
+        module = updater(isolate_default_policy=False)
+        policy = module.load_refresh_policy(module.DEFAULT_POLICY_FILE, include_local=False)
+        self.assertIsInstance(policy, dict)
+        for target in module.VALID_TARGETS:
+            fixed_map, ignore_set = module.resolve_target_policy(policy, target)
+            self.assertIsInstance(fixed_map, dict)
+            self.assertIsInstance(ignore_set, frozenset)
+            self.assertTrue(set(policy.get("ignore", ())) <= ignore_set)
+
+    def test_default_provider_is_all_across_both_providers(self):
+        module = updater()
+        text = '{"aliases":{"claude-opus-5":"a-1","gpt-6-sol":"o-1"}}\n'
+        catalogues = {"anthropic": {"opus": "claude-opus-9"}, "openai": {"sol": "gpt-9-sol"}}
+        with tempfile.TemporaryDirectory() as temporary:
+            config = Path(temporary) / "config.json"
+            config.write_text(text)
+            with patch.object(
+                module, "fetch_latest_public", side_effect=lambda provider, lines: catalogues[provider]
+            ) as public:
+                with patch("sys.stdout", new_callable=io.StringIO):
+                    self.assertEqual(module.main(["--config", str(config), "--write"]), 0)
+            self.assertEqual(public.call_count, 2)
+            self.assertEqual(
+                json.loads(config.read_text())["aliases"],
+                {"claude-opus-9": "a-1", "gpt-9-sol": "o-1"},
+            )
+
+    def test_fixed_pins_line_and_skips_network_discovery(self):
+        module = updater()
+        text = (
+            '{"aliases":{"gpt-6.2-sol":"o-1","gpt-6.1-astra":"o-0"},'
+            '"model_name_base_model_map":{"o-1":"gpt-6.2-sol","o-0":"gpt-6.1-astra"}}\n'
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            config = Path(temporary) / "config.json"
+            policy = Path(temporary) / "model-refresh.json"
+            config.write_text(text)
+            policy.write_text(json.dumps({"fixed": ["gpt-6.1-sol", "gpt-6.1-astra"], "ignore": []}))
+            with patch.object(module, "fetch_latest_public") as fetch:
+                with patch("sys.stdout", new_callable=io.StringIO) as out:
+                    self.assertEqual(
+                        module.main(["--config", str(config), "--policy", str(policy), "--write"]),
+                        0,
+                    )
+                fetch.assert_not_called()
+                self.assertIn("[litellm] fixed sol -> gpt-6.1-sol", out.getvalue())
+            after = json.loads(config.read_text())
+            self.assertEqual(after["aliases"], {"gpt-6.1-sol": "o-1", "gpt-6.1-astra": "o-0"})
+            self.assertEqual(
+                after["model_name_base_model_map"],
+                {"o-1": "gpt-6.1-sol", "o-0": "gpt-6.1-astra"},
+            )
+
+    def test_ignore_skips_specific_version_public_and_upgrades_on_next_release(self):
+        module = updater()
+        doc_62 = (
+            "# Models\n## Featured models\n"
+            "- [GPT Sol](/api/docs/models/gpt-6.2-sol.md): Current\n"
+            "- [GPT Astra](/api/docs/models/gpt-6.3-astra.md): Current\n"
+        )
+        doc_63 = (
+            "# Models\n## Featured models\n"
+            "- [GPT Sol](/api/docs/models/gpt-6.3-sol.md): Next\n"
+            "- [GPT Astra](/api/docs/models/gpt-6.3-astra.md): Current\n"
+        )
+        ignored_out = {}
+        latest = module.fetch_latest_public(
+            "openai",
+            {"sol", "astra"},
+            open_url=lambda r, timeout: io.BytesIO(doc_62.encode()),
+            ignore={"gpt-6.2-sol"},
+            ignored_out=ignored_out,
+        )
+        self.assertEqual(latest, {"astra": "gpt-6.3-astra"})
+        self.assertEqual(ignored_out, {"sol": "gpt-6.2-sol"})
+
+        # Next release gpt-6.3-sol is NOT ignored and updates normally.
+        ignored_next = {}
+        latest_next = module.fetch_latest_public(
+            "openai",
+            {"sol", "astra"},
+            open_url=lambda r, timeout: io.BytesIO(doc_63.encode()),
+            ignore={"gpt-6.2-sol"},
+            ignored_out=ignored_next,
+        )
+        self.assertEqual(latest_next, {"sol": "gpt-6.3-sol", "astra": "gpt-6.3-astra"})
+        self.assertEqual(ignored_next, {})
+
+        # End-to-end CLI with ignored featured version preserves sol while updating astra.
+        text = '{"aliases":{"gpt-6.1-sol":"o-1","gpt-6.2-astra":"o-0"}}\n'
+        with tempfile.TemporaryDirectory() as temporary:
+            config = Path(temporary) / "config.json"
+            policy = Path(temporary) / "model-refresh.json"
+            config.write_text(text)
+            policy.write_text(json.dumps({"fixed": [], "ignore": ["gpt-6.2-sol"]}))
+            with patch.object(
+                module,
+                "fetch_latest_public",
+                side_effect=lambda provider, lines, ignore=None, ignored_out=None: (
+                    ignored_out.update({"sol": "gpt-6.2-sol"}) or {"astra": "gpt-6.3-astra"}
+                ),
+            ):
+                with patch("sys.stdout", new_callable=io.StringIO) as out:
+                    self.assertEqual(
+                        module.main(["--config", str(config), "--policy", str(policy), "--write"]),
+                        0,
+                    )
+                self.assertIn("[litellm] ignored sol: skipped gpt-6.2-sol", out.getvalue())
+            self.assertEqual(
+                json.loads(config.read_text())["aliases"],
+                {"gpt-6.1-sol": "o-1", "gpt-6.3-astra": "o-0"},
+            )
+
+    def test_ignore_public_anthropic_and_openai_images(self):
+        module = updater()
+        anth_doc = (
+            "## Latest models\n"
+            "| Claude API ID | `claude-opus-5-6` | `claude-sonnet-5-6` |\n"
+        )
+        anth_ignored = {}
+        anth_latest = module.fetch_latest_public(
+            "anthropic",
+            {"opus", "sonnet"},
+            open_url=lambda r, timeout: io.BytesIO(anth_doc.encode()),
+            ignore={"claude-opus-5-6"},
+            ignored_out=anth_ignored,
+        )
+        self.assertEqual(anth_latest, {"sonnet": "claude-sonnet-5-6"})
+        self.assertEqual(anth_ignored, {"opus": "claude-opus-5-6"})
+
+        img_doc = (
+            "## Browse our full catalog of models\n"
+            "- [Img 2.6](/api/docs/models/gpt-image-2.6-flare.md): Stable\n"
+            "- [Img 2.7](/api/docs/models/gpt-image-2.7-flare.md): Ignored\n"
+            "- [Img 2.7 Sun](/api/docs/models/gpt-image-2.7-sunburst.md): OnlyIgnored\n"
+        )
+        img_ignored = {}
+        img_latest = module.fetch_latest_public(
+            "openai",
+            {"flare", "sunburst"},
+            open_url=lambda r, timeout: io.BytesIO(img_doc.encode()),
+            ignore={"gpt-image-2.7-flare", "gpt-image-2.7-sunburst"},
+            ignored_out=img_ignored,
+        )
+        self.assertEqual(img_latest, {"flare": "gpt-image-2.6-flare"})
+        self.assertEqual(img_ignored, {"sunburst": "gpt-image-2.7-sunburst"})
+
+    def test_ignore_api_sources_pick_next_non_ignored_or_skip_if_all_ignored(self):
+        module = updater()
+        openai_models = [
+            {"id": "gpt-6.1-sol"},
+            {"id": "gpt-6.2-sol"},
+            {"id": "gpt-6.2-astra"},
+        ]
+        ignored_out = {}
+        latest = module.fetch_latest_openai(
+            "test-key",
+            {"sol", "astra"},
+            open_url=lambda r, timeout: io.BytesIO(json.dumps({"object": "list", "data": openai_models}).encode()),
+            ignore={"gpt-6.2-sol", "gpt-6.2-astra"},
+            ignored_out=ignored_out,
+        )
+        self.assertEqual(latest, {"sol": "gpt-6.1-sol"})
+        self.assertEqual(ignored_out, {"astra": "gpt-6.2-astra"})
+
+        # When gpt-6.3-sol releases, OpenAI API selects gpt-6.3-sol despite ignoring gpt-6.2-sol.
+        openai_next = [*openai_models, {"id": "gpt-6.3-sol"}]
+        latest_next = module.fetch_latest_openai(
+            "test-key",
+            {"sol"},
+            open_url=lambda r, timeout: io.BytesIO(json.dumps({"object": "list", "data": openai_next}).encode()),
+            ignore={"gpt-6.2-sol"},
+        )
+        self.assertEqual(latest_next, {"sol": "gpt-6.3-sol"})
+
+        # Anthropic newest-first skips ignored entry and picks next active, or skips if all ignored.
+        anth_pages = [
+            {
+                "data": [
+                    {"line": "opus", "id": "claude-opus-5-6", "lifecycle": "active"},
+                    {"line": "opus", "id": "claude-opus-5-5", "lifecycle": "active"},
+                    {"line": "sonnet", "id": "claude-sonnet-5-6", "lifecycle": "active"},
+                ],
+                "has_more": False,
+                "last_id": "claude-sonnet-5-6",
+            }
+        ]
+        anth_ignored = {}
+        anth_latest = module.fetch_latest(
+            "test-key",
+            {"opus", "sonnet"},
+            open_url=lambda r, timeout: io.BytesIO(json.dumps(anth_pages[0]).encode()),
+            ignore={"claude-opus-5-6", "claude-sonnet-5-6"},
+            ignored_out=anth_ignored,
+        )
+        self.assertEqual(anth_latest, {"opus": "claude-opus-5-5"})
+        self.assertEqual(anth_ignored, {"sonnet": "claude-sonnet-5-6"})
+
+    def test_policy_validation_and_local_merge_fail_closed(self):
+        module = updater()
+        bad_policies = [
+            ({"fixed": ["gpt-6.1-sol", "gpt-6.2-sol"]}, "Conflicting fixed"),
+            ({"fixed": ["gpt-6.1-sol"], "ignore": ["gpt-6.1-sol"]}, "both fixed and ignored"),
+            (
+                {
+                    "fixed": ["gpt-6.1-sol"],
+                    "ignore": ["gpt-6.1-sol"],
+                    "targets": {"litellm": {"fixed": ["gpt-6.2-sol"]}},
+                },
+                "both fixed and ignored",
+            ),
+            (
+                {"ignore": ["gpt-6.2-sol"], "targets": {"litellm": {"fixed": ["gpt-6.2-sol"]}}},
+                "both fixed and ignored",
+            ),
+            ({"fixed": ["openai/gpt-6.1-sol"]}, "Invalid canonical"),
+            ({"fixed": ["gemini-4-neon-xhigh"]}, "Unsupported canonical"),
+            ({"ignore": ["gpt-6.2-sol", "gpt-6.2-sol"]}, "Duplicate ignored"),
+            ({"unknown": []}, "Unsupported key"),
+            ({"targets": {"unknown": {}}}, "Unsupported refresh policy target"),
+        ]
+        for bad, pattern in bad_policies:
+            with self.subTest(bad=bad), self.assertRaisesRegex(module.UpdateError, pattern):
+                module.validate_refresh_policy(bad)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary) / "model-refresh.json"
+            local = Path(temporary) / "model-refresh.local.json"
+            base.write_text(json.dumps({"fixed": ["gpt-6.1-sol"], "ignore": ["gpt-6.2-astra"]}))
+            local.write_text(json.dumps({"targets": {"cli-proxy-api": {"fixed": ["gpt-6.0-sol"]}}}))
+            merged = module.load_refresh_policy(base, include_local=True)
+            self.assertEqual(
+                module.resolve_target_policy(merged, "litellm"),
+                ({("openai", "sol"): "gpt-6.1-sol"}, frozenset({"gpt-6.2-astra"})),
+            )
+            self.assertEqual(
+                module.resolve_target_policy(merged, "cli-proxy-api"),
+                ({("openai", "sol"): "gpt-6.0-sol"}, frozenset({"gpt-6.2-astra"})),
+            )
+            # --no-local skips sibling override.
+            no_local = module.load_refresh_policy(base, include_local=False)
+            self.assertEqual(
+                module.resolve_target_policy(no_local, "cli-proxy-api"),
+                ({("openai", "sol"): "gpt-6.1-sol"}, frozenset({"gpt-6.2-astra"})),
+            )
+            # Symlinked local policy (even broken) is rejected fail-closed.
+            local.unlink()
+            local.symlink_to(Path(temporary) / "missing.json")
+            with self.assertRaisesRegex(module.UpdateError, "symlink"):
+                module.load_refresh_policy(base, include_local=True)
+
+    def test_cpa_repository_config_updates_only_codex_and_preserves_comments_and_regexes(self):
+        module = updater()
+        cpa_path = SCRIPT.parents[1] / "configs/cli-proxy-api/config.yaml"
+        text = cpa_path.read_text(encoding="utf-8")
+        self.assertEqual(module.required_cpa_lines(text, "openai"), {"astra", "sol", "terra", "luna"})
+        self.assertEqual(module.required_cpa_lines(text, "anthropic"), set())
+
+        # Synthetic future catalogue fixture, not a claim of live availability.
+        latest = {line: f"gpt-7-{line}" for line in ("astra", "sol", "terra", "luna")}
+        updated, changes = module.update_cpa_model_aliases(text, latest, "openai")
+        self.assertEqual(len(changes), 36)
+        self.assertEqual(module.update_cpa_model_aliases(updated, latest, "openai"), (updated, []))
+
+        before_lines = text.splitlines()
+        after_lines = updated.splitlines()
+        self.assertEqual(len(before_lines), len(after_lines))
+        changed_lines = [(i + 1, a, b) for i, (a, b) in enumerate(zip(before_lines, after_lines)) if a != b]
+        self.assertEqual(len(changed_lines), 36)
+        for _, old_line, new_line in changed_lines:
+            self.assertRegex(old_line, r'^\s+name: "gpt-6(?:\.\d+)?-(astra|sol|terra|luna)"$')
+            self.assertRegex(new_line, r'^\s+name: "gpt-7-(astra|sol|terra|luna)"$')
+
+        # Comments, sensitive-patterns-replace regexes, and antigravity Gemini aliases are untouched.
+        parsed_before = module._load_cpa_config(text)
+        parsed_after = module._load_cpa_config(updated)
+        self.assertEqual(
+            parsed_after["oauth"]["model-alias"]["antigravity"],
+            parsed_before["oauth"]["model-alias"]["antigravity"],
+        )
+        self.assertEqual(
+            parsed_after["oauth"]["providers"],
+            parsed_before["oauth"]["providers"],
+        )
+        self.assertEqual(parsed_after["requests"], parsed_before["requests"])
+        self.assertEqual(len(parsed_after["oauth"]["model-alias"]["codex"]), 36)
+        self.assertTrue(
+            all(
+                entry["name"].startswith("gpt-7-")
+                for entry in parsed_after["oauth"]["model-alias"]["codex"]
+            )
+        )
+
+    def test_cpa_yaml_scalar_styles_and_non_matching_sections(self):
+        module = updater()
+        cpa_yaml = (
+            "# Header comment\n"
+            "config-version: 8\n"
+            "oauth:\n"
+            "  providers:\n"
+            "    nested:\n"
+            "      model-alias:\n"
+            "        codex:\n"
+            "          - name: gpt-6.1-sol\n"
+            "  model-alias:\n"
+            "    codex:\n"
+            "      - alias: a-0\n"
+            "        name-extra: gpt-6.1-sol\n"
+            '        name: "gpt-6.1-sol"  # double-quoted\n'
+            "      - name: 'gpt-6.1-astra'  # dash-first single-quoted\n"
+            "        alias: a-1\n"
+            "      -\n"
+            "        alias: a-2\n"
+            "        name: gpt-6.1-terra # plain scalar\n"
+            "    antigravity:\n"
+            '      - name: "gemini-4-neon-xhigh"\n'
+            '        alias: "a-0"\n'
+            "requests:\n"
+            "  payload:\n"
+            "    override:\n"
+            "      - models:\n"
+            "          - name: gpt-6.1-sol\n"
+        )
+        latest = {"sol": "gpt-7-sol", "astra": "gpt-7-astra", "terra": "gpt-7-terra"}
+        updated, changes = module.update_cpa_model_aliases(cpa_yaml, latest, "openai")
+        self.assertEqual(len(changes), 3)
+        self.assertIn('        name: "gpt-7-sol"  # double-quoted\n', updated)
+        self.assertIn("      - name: 'gpt-7-astra'  # dash-first single-quoted\n", updated)
+        self.assertIn("        name: gpt-7-terra # plain scalar\n", updated)
+        # Unrelated sections & non-`name` keys must remain untouched.
+        self.assertIn("          - name: gpt-6.1-sol\n", updated)
+        self.assertIn("        name-extra: gpt-6.1-sol\n", updated)
+        self.assertIn('      - name: "gemini-4-neon-xhigh"\n', updated)
+
+    def test_multi_target_cli_shares_discovery_cache_and_applies_target_overrides_atomically(self):
+        module = updater()
+        litellm_text = (
+            '{"providers":{"cli-proxy-api":{"interfaces":{"openai":{"models":'
+            '{"o-1":{},"gpt-image-2.5-flare":{}}}}}},'
+            '"aliases":{"gpt-6.1-sol":"o-1","gpt-6.1-astra":"o-0"}}\n'
+        )
+        cpa_text = (
+            "config-version: 8\n"
+            "oauth:\n"
+            "  model-alias:\n"
+            "    codex:\n"
+            '      - alias: "o-0"\n'
+            '        name: "gpt-6.1-astra"\n'
+            '      - alias: "o-1"\n'
+            '        name: "gpt-6.1-sol"\n'
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            litellm_path = Path(temporary) / "config.json"
+            cpa_path = Path(temporary) / "config.yaml"
+            policy_path = Path(temporary) / "model-refresh.json"
+            litellm_path.write_text(litellm_text)
+            cpa_path.write_text(cpa_text)
+            # Same empty policy -> discovery cache is shared across litellm + cli-proxy-api (1 fetch!).
+            policy_path.write_text(json.dumps({"fixed": [], "ignore": []}))
+            latest = {
+                "sol": "gpt-6.3-sol",
+                "astra": "gpt-6.3-astra",
+                "flare": "gpt-image-2.6-flare",
+            }
+            with patch.object(module, "fetch_latest_public", return_value=latest) as fetch:
+                with patch("sys.stdout", new_callable=io.StringIO) as out:
+                    rc = module.main(
+                        [
+                            "--config", str(litellm_path),
+                            "--cpa-config", str(cpa_path),
+                            "--policy", str(policy_path),
+                            "--write",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                self.assertEqual(fetch.call_count, 1)
+                self.assertIn("cpa_model_alias[codex/o-1]: gpt-6.1-sol -> gpt-6.3-sol", out.getvalue())
+            self.assertIn('"gpt-6.3-sol":', litellm_path.read_text())
+            self.assertIn('name: "gpt-6.3-sol"', cpa_path.read_text())
+            self.assertIn('name: "gpt-6.3-astra"', cpa_path.read_text())
+
+            # Target-specific override: pin CPA sol back to gpt-6.1-sol while leaving LiteLLM at gpt-6.3-sol.
+            policy_path.write_text(
+                json.dumps({"targets": {"cli-proxy-api": {"fixed": ["gpt-6.1-sol"]}}})
+            )
+            with patch.object(module, "fetch_latest_public", return_value=latest):
+                with patch("sys.stdout", new_callable=io.StringIO):
+                    rc = module.main(
+                        [
+                            "--config", str(litellm_path),
+                            "--cpa-config", str(cpa_path),
+                            "--policy", str(policy_path),
+                            "--write",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+            self.assertIn('"gpt-6.3-sol":', litellm_path.read_text())
+            self.assertIn('name: "gpt-6.1-sol"', cpa_path.read_text())
+            self.assertIn('name: "gpt-6.3-astra"', cpa_path.read_text())
+
+            # Concurrent edit on CPA during discovery aborts before writing EITHER file.
+            litellm_before = litellm_path.read_text()
+            cpa_concurrent = cpa_path.read_text() + "# concurrent edit\n"
+
+            def mutate_cpa(provider, lines):
+                cpa_path.write_text(cpa_concurrent)
+                return {
+                    "sol": "gpt-6.4-sol",
+                    "astra": "gpt-6.4-astra",
+                    "flare": "gpt-image-2.7-flare",
+                }
+
+            with patch.object(module, "fetch_latest_public", side_effect=mutate_cpa):
+                with patch("sys.stdout", new_callable=io.StringIO), patch("sys.stderr", new_callable=io.StringIO):
+                    rc = module.main(
+                        [
+                            "--config", str(litellm_path),
+                            "--cpa-config", str(cpa_path),
+                            "--no-policy",
+                            "--write",
+                        ]
+                    )
+                self.assertEqual(rc, 1)
+            self.assertEqual(litellm_path.read_text(), litellm_before)
+            self.assertEqual(cpa_path.read_text(), cpa_concurrent)
+
+    def test_cpa_only_target_and_invalid_cpa_config_fail_before_discovery(self):
+        module = updater()
+        with tempfile.TemporaryDirectory() as temporary:
+            bad_cpa = Path(temporary) / "config.yaml"
+            bad_cpa.write_text("config-version: 7\noauth: {}\n")
+            with patch.object(module, "fetch_latest_public") as fetch:
+                with patch("sys.stderr", new_callable=io.StringIO) as err:
+                    self.assertEqual(module.main(["--cpa-config", str(bad_cpa), "--write"]), 1)
+                fetch.assert_not_called()
+                self.assertIn("v8 YAML mapping", err.getvalue())
 
 
 if __name__ == "__main__":

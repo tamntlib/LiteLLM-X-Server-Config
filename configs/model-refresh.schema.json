@@ -1,0 +1,78 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://example.com/model-refresh.schema.json",
+  "title": "Model Refresh Policy Schema",
+  "description": "Shared fixed/ignore model version policy for scripts/refresh_model_config.py across LiteLLM (configs/litellm/config.json) and CLIProxyAPI (configs/cli-proxy-api/config.yaml).",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "JSON Schema reference"
+    },
+    "$delete": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "fixed": {
+      "type": "array",
+      "description": "Canonical model IDs pinned for their model line across all targets (e.g. 'gpt-6.1-sol'). Pinned lines are held at the declared version and skip upstream discovery.",
+      "items": {
+        "$ref": "#/$defs/canonical_model_id"
+      },
+      "uniqueItems": true
+    },
+    "ignore": {
+      "type": "array",
+      "description": "Specific canonical model versions skipped during discovery across all targets (e.g. 'gpt-6.2-sol'). Newer versions of the same line (e.g. 'gpt-6.3-sol') still update normally.",
+      "items": {
+        "$ref": "#/$defs/canonical_model_id"
+      },
+      "uniqueItems": true
+    },
+    "targets": {
+      "type": "object",
+      "description": "Optional per-target overrides merged over top-level fixed/ignore.",
+      "additionalProperties": false,
+      "properties": {
+        "litellm": {
+          "$ref": "#/$defs/target_policy"
+        },
+        "cli-proxy-api": {
+          "$ref": "#/$defs/target_policy"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "canonical_model_id": {
+      "type": "string",
+      "pattern": "^(claude-(fable|opus|sonnet|haiku)-\\d+(?:-\\d+)*|gpt-\\d+(?:\\.\\d+)*-(astra|sol|terra|luna)|gpt-image-\\d+(?:\\.\\d+)*-(flare|sunburst))$"
+    },
+    "target_policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "fixed": {
+          "type": "array",
+          "description": "Target-specific line pins overriding top-level fixed for the same line.",
+          "items": {
+            "$ref": "#/$defs/canonical_model_id"
+          },
+          "uniqueItems": true
+        },
+        "ignore": {
+          "type": "array",
+          "description": "Additional target-specific model versions to ignore (unioned with top-level ignore).",
+          "items": {
+            "$ref": "#/$defs/canonical_model_id"
+          },
+          "uniqueItems": true
+        }
+      }
+    }
+  }
+}

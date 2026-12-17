@@ -15,6 +15,8 @@ This repository stops at **offline build/validation and LiteLLM / CLIProxyAPI Ma
 ├── configs.env                    # Content-addressed Docker config mapping (12-hex SHA-256)
 ├── .env.example                   # Stack environment template
 ├── configs/
+│   ├── model-refresh.json         # Shared fixed/ignore policy for scripts/refresh_model_config.py
+│   ├── model-refresh.schema.json
 │   ├── litellm/
 │   │   ├── bootstrap.yaml         # Boot-only LiteLLM proxy YAML mounted at /app/config.yaml
 │   │   ├── tamntlib_hooks.py      # Runtime callback module mounted at /app/tamntlib_hooks.py
@@ -28,13 +30,13 @@ This repository stops at **offline build/validation and LiteLLM / CLIProxyAPI Ma
 │       └── config.local.example.yaml  # Template for machine-local secrets (`config.local.yaml`)
 ├── scripts/
 │   ├── build.sh                   # Offline Compose render + validation into build/
+│   ├── refresh_model_config.py    # Shared Claude/GPT model refresher (LiteLLM + CLIProxyAPI)
 │   ├── _lib/                      # Shared stdlib helpers (env, http, atomic_write, yaml_codec)
 │   ├── litellm/
 │   │   ├── config_generate.py     # Generate resolved build/config.gen.json
 │   │   ├── config_sync.py         # Sync resolved config to LiteLLM management API
 │   │   ├── key_create.py          # Create LiteLLM user + API key
-│   │   ├── key_limits.py          # Bulk-apply key rate/budget limits
-│   │   └── refresh_model_config.py  # Refresh model catalog metadata
+│   │   └── key_limits.py          # Bulk-apply key rate/budget limits
 │   └── cli-proxy-api/
 │       ├── config_generate.py     # Merge config.yaml + config.local.yaml -> build/cli-proxy-api.gen.yaml
 │       └── config_sync.py         # Sync merged YAML via GET/PUT /v8/management/config.yaml (ETag/If-Match)
@@ -181,6 +183,24 @@ python3 scripts/cli-proxy-api/config_sync.py --check-plugins
 
 On first boot of a fresh volume, `cli-proxy-api` copies `configs/cli-proxy-api/bootstrap.yaml` (0 secrets) and accepts `MANAGEMENT_PASSWORD` (`CLI_PROXY_API_MANAGEMENT_KEY` from `.env`) so `scripts/cli-proxy-api/config_sync.py` can push the complete configuration immediately.
 
+### Model catalog refresh (`scripts/refresh_model_config.py`)
+
+```bash
+# Preview updates across all providers (Anthropic + OpenAI) and both targets (LiteLLM + CLIProxyAPI)
+python3 scripts/refresh_model_config.py --dry-run
+
+# Apply updates locally (never syncs or deploys)
+python3 scripts/refresh_model_config.py --write
+
+# Optional scoping: --provider anthropic|openai|all, --target litellm|cli-proxy-api|all, --source public|api
+python3 scripts/refresh_model_config.py --target cli-proxy-api --dry-run
+```
+
+Shared version controls live in `configs/model-refresh.json` (plus optional gitignored `configs/model-refresh.local.json`, auto-merged unless `--no-local` is passed):
+- `fixed`: canonical model IDs pinned for their model line (for example `["gpt-6.1-sol"]`), skipping upstream discovery for those lines.
+- `ignore`: specific canonical model versions skipped during discovery (for example `["gpt-6.2-sol"]`); newer releases on the same line (such as `gpt-6.3-sol`) still upgrade automatically.
+- `targets.litellm` / `targets.cli-proxy-api`: optional per-target `fixed` / `ignore` overrides.
+
 See [LiteLLM upgrade checklist](docs/litellm-upgrade-checklist.md) for upstream LiteLLM release verification, hook invariants, and rollback procedures.
 
 ## Local and secret files
@@ -189,6 +209,7 @@ All local/secret files follow `*.local.*` or `.env` and are ignored by Git (keep
 
 - `.env`
 - `llmproxy.local.yaml`
+- `configs/model-refresh.local.json`
 - `configs/litellm/config.local.json`
 - `configs/litellm/key-limits.local.json`
 - `configs/cli-proxy-api/config.local.yaml`

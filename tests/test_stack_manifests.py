@@ -22,15 +22,17 @@ class StackManifestContractTest(unittest.TestCase):
             "configs.env",
             ".env.example",
             "scripts/build.sh",
+            "scripts/refresh_model_config.py",
             "scripts/_lib/yaml_codec.py",
             "scripts/_lib/cli_proxy_api.py",
             "scripts/litellm/config_generate.py",
             "scripts/litellm/config_sync.py",
             "scripts/litellm/key_create.py",
             "scripts/litellm/key_limits.py",
-            "scripts/litellm/refresh_model_config.py",
             "scripts/cli-proxy-api/config_generate.py",
             "scripts/cli-proxy-api/config_sync.py",
+            "configs/model-refresh.json",
+            "configs/model-refresh.schema.json",
             "configs/litellm/bootstrap.yaml",
             "configs/litellm/tamntlib_hooks.py",
             "configs/litellm/config.json",
@@ -90,6 +92,8 @@ class StackManifestContractTest(unittest.TestCase):
 
     def test_public_json_files_are_valid_json(self):
         for rel in (
+            "configs/model-refresh.json",
+            "configs/model-refresh.schema.json",
             "configs/litellm/config.json",
             "configs/litellm/config.schema.json",
             "configs/litellm/key-limits.json",
@@ -136,6 +140,7 @@ class StackManifestContractTest(unittest.TestCase):
         allowed_local_names = {
             "llmproxy.local.yaml",
             "llmproxy.local.example.yaml",
+            "model-refresh.local.json",
             "config.local.json",
             "key-limits.local.json",
             "config.local.yaml",

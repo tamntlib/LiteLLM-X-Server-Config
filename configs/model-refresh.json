@@ -1,0 +1,7 @@
+{
+  "$schema": "./model-refresh.schema.json",
+  "fixed": [],
+  "ignore": [
+    "gpt-6.2-sol"
+  ]
+}
