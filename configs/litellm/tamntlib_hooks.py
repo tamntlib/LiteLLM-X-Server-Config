@@ -28,6 +28,8 @@ OPENAI_TIER_CALL_TYPES: Final = frozenset(
         "responses",
         "aresponses",
         "_aresponses_websocket",
+        "compact_responses",
+        "acompact_responses",
     }
 )
 OPENAI_CALL_TYPES: Final = OPENAI_TIER_CALL_TYPES | frozenset(
@@ -43,6 +45,8 @@ USER_AGENT_FORWARD_CALL_TYPES: Final = frozenset(
         "acompletion",
         "aresponses",
         "responses",
+        "acompact_responses",
+        "compact_responses",
         "anthropic_messages",
     }
 )

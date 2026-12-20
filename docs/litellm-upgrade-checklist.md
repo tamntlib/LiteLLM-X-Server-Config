@@ -2,7 +2,9 @@
 
 Reference specification and operator runbook for validating new upstream LiteLLM releases (`ghcr.io/berriai/litellm:main-stable` or a pinned tag) against this repository's zero-fork deployment architecture.
 
-Baseline verified by this document: upstream `ghcr.io/berriai/litellm:main-stable` (`v1.113.4`, `sha256:81d3e9bd0f7f2009b8da0fcf2c047f8b83b1dabbd040e62db613cb43ea597bed`), standalone callback module `configs/litellm/tamntlib_hooks.py`, CLIProxyAPI v8 (`v8.1.19`), and the `service-tier-sync` plugin (`v0.2.0`).
+Baseline verified by this document:
+- Offline Phase 1 candidate verified: upstream `ghcr.io/berriai/litellm:main-stable` (`v1.114.2`, `sha256:bbd6a42197374609fba9da8ca2e4a48d96cae2c60662d94ecd4627fe3481bec3`, Python `3.13.18`), standalone callback module `configs/litellm/tamntlib_hooks.py`, and `litellm --validate_config`.
+- Last live Phases 2–4 verified baseline: upstream `ghcr.io/berriai/litellm:main-stable` (`v1.113.4`, `sha256:81d3e9bd0f7f2009b8da0fcf2c047f8b83b1dabbd040e62db613cb43ea597bed`), CLIProxyAPI v8 (`v8.1.19`), and the `service-tier-sync` plugin (`v0.2.0`). Complete Phases 2–4 below before treating `v1.114.2` as live-verified.
 
 Authoring or reading this checklist does not grant execution, sync, or deployment authority. Keep live mutations separate and explicitly authorized.
 
@@ -18,7 +20,7 @@ Keep the callback order below intact. Moving a hook changes policy enforcement a
 |---|---|---|
 | 1 | `s3_v2` | Cold-storage logging. |
 | 2 | `tamntlib_hooks.client_restriction` | Enforces `MODEL_CLIENT_RESTRICTIONS` on the original client-requested model (`proxy_server_request.client_requested_model` / request body `model`, before alias rewrite) and the HTTP `User-Agent` header. Never trusts `metadata.user_agent`. Direct `a-*` and `o-*` models are not client-UA restricted; access to them is gated by Access Groups. |
-| 3 | `tamntlib_hooks.endpoint_routing` | Enforces `ANTHROPIC_ONLY_MODELS` (`a-*,claude-*` -> `/v1/messages` only) and `OPENAI_ONLY_MODELS` (`o-*,gpt-*` -> OpenAI chat, responses, responses websocket, and image endpoints only). Checks requested names, alias targets, deployment IDs, and comma-separated batch models. |
+| 3 | `tamntlib_hooks.endpoint_routing` | Enforces `ANTHROPIC_ONLY_MODELS` (`a-*,claude-*` -> `/v1/messages` only) and `OPENAI_ONLY_MODELS` (`o-*,gpt-*` -> OpenAI chat, responses, responses websocket, responses compaction, and image endpoints only). Checks requested names, alias targets, deployment IDs, and comma-separated batch models. |
 | 4 | `tamntlib_hooks.alias_router` | Resolves `router_settings.model_group_alias` (including hidden `*` wildcard aliases) to the target model group before Router dispatch so LiteLLM `fallbacks` still fire. Precedence is exact match, then most-specific wildcard (most literal characters, fewest wildcards, declaration order), then broad wildcard. |
 | 5 | `tamntlib_hooks.fast_mode` | Registers Anthropic fast-mode pricing and `supports_speed` in `litellm.model_cost`, and locks configured `litellm_params.speed` / `litellm_params.service_tier` against client overrides. |
 | 6 | `tamntlib_hooks.client_user_agent` | Opt-in (`LITELLM_FORWARD_CLIENT_USER_AGENT=true`) request-local `User-Agent` forwarding with CRLF stripping; never mutates global `litellm.headers`. |
@@ -32,7 +34,7 @@ Retired legacy components that must remain absent:
 ### Router cooldown configuration (`configs/litellm/bootstrap.yaml`)
 
 - `router_settings.disable_cooldowns: true` must stay in `configs/litellm/bootstrap.yaml`, not only in the database (`POST /config/update`).
-- In LiteLLM `v1.113.x` (verified through `v1.113.4`), `proxy_config.load_config()` builds `litellm.Router.from_config(...)` before `prisma_client` connects, and `disable_cooldowns` is outside `RUNTIME_UPDATABLE_ROUTER_SETTINGS`. A DB-only `disable_cooldowns: true` therefore shows up in `GET /router/settings` (`source: "db"`) but is silently ignored on startup and reloads, letting upstream `Retry-After` headers put deployments into multi-day cooldowns even when `cooldown_time: 0`.
+- In LiteLLM `v1.113.x`–`v1.114.x` (verified through `v1.114.2`), `proxy_config.load_config()` builds `litellm.Router.from_config(...)` before `prisma_client` connects, and `disable_cooldowns` is outside `RUNTIME_UPDATABLE_ROUTER_SETTINGS`. A DB-only `disable_cooldowns: true` therefore shows up in `GET /router/settings` (`source: "db"`) but is silently ignored on startup and reloads, letting upstream `Retry-After` headers put deployments into multi-day cooldowns even when `cooldown_time: 0`.
 - Declaring `router_settings.disable_cooldowns: true` in `bootstrap.yaml` assigns `source: "config"` to `disable_cooldowns` alone, preserves DB ownership for all other `router_settings` (`model_group_alias`, `fallbacks`, `cooldown_time`), and remains compatible with `scripts/litellm/config_sync.py` (`SettingsStore.rejected_writes` permits same-value writes).
 
 ### Model variants, vision routing, fallbacks, and access groups
@@ -50,7 +52,7 @@ Defined in `configs/litellm/config.json`:
 
 ## 2. Fast-Mode Pricing, Reloads, and Client Edge Cases
 
-Every behavior below was verified live and must be re-verified when upgrading LiteLLM or CLIProxyAPI.
+Baseline behaviors below were verified live on the last live-verified release (`v1.113.4`); `v1.114.x` additions were verified offline in Phase 1 and must be re-verified live in Phases 2–4 when upgrading LiteLLM or CLIProxyAPI.
 
 ### `LITELLM_DROP_PARAMS=True` and Anthropic `/v1/messages` pricing (`a-0..a-3`, `a-*-fast`)
 
@@ -68,13 +70,19 @@ Every behavior below was verified live and must be re-verified when upgrading Li
 - LiteLLM bills OpenAI fast mode strictly from `service_tier: "priority"` (2x), not Anthropic `speed: "fast"`.
 - **Required CPA plugin (`service-tier-sync` `v0.2.0`):** Upstream Codex responses frequently omit `service_tier` or return `"default"` / `null` even when priority was requested, causing LiteLLM to bill 1x. CPA must load `service-tier-sync` (`enabled: true`, `priority_models: ["*-fast"]`) from the `tamntlib/cpa-plugins` store `registry.json` so non-stream and SSE responses returning `"default"`, `null`, or missing `service_tier` are rewritten to `"priority"` when priority/fast was requested or the model matches `*-fast`.
 - CPA `requests.payload.override` forces `service_tier: priority` (`codex`) and `speed: fast` (`claude`) for `a-*-fast` and `o-*-fast`.
-- `FastModeHook` locks `service_tier: "priority"` on `o-*-fast` (and strips `extra_body.service_tier`) across `/v1/chat/completions`, `/v1/responses`, and `_aresponses_websocket`. This blocks both under-billing (`flex`, `default`, `standard`, `auto`) and accidental 3x over-billing (`ultrafast`).
+- `FastModeHook` locks `service_tier: "priority"` on `o-*-fast` (and strips `extra_body.service_tier`) across `/v1/chat/completions`, `/v1/responses`, `/v1/responses/compact`, and `_aresponses_websocket`. This blocks both under-billing (`flex`, `default`, `standard`, `auto`) and accidental 3x over-billing (`ultrafast`).
 - Normal `o-*` groups preserve client-sent `service_tier` (`flex` -> 0.5x, `priority` -> 2x). Mixed groups (where only some deployments declare a tier) also preserve client-sent values.
 
-### Price data reload (`POST /reload/model_cost_map` and scheduled reloads)
+### Price data reload (`POST /reload/model_cost_map`, `scheduled_pricing`, and startup refresh)
 
 - `FastModeHook` registers entries with `litellm.register_model(..., persist_across_reloads=True)`. During a catalog reload (`refetch_model_cost_map` -> `adopt_model_cost_map` -> `reapply_runtime_model_cost_registrations`), LiteLLM replays those entries onto the new `litellm.model_cost` table so `anthropic/gpt-*` and `a-*` are never dropped.
-- Right after reload, replayed entries temporarily keep their pre-reload snapshot until the next `/v1/messages` request. On that request, `FastModeHook.sync_from_router()` compares the full `source_row` snapshot (covering all pricing and capability fields, including `cache_read_input_token_cost` and tiered fields), checks that every landed key still has `supports_speed is True`, and re-registers updated prices before the request is billed.
+- Right after reload, replayed entries temporarily keep their pre-reload snapshot until the next `/v1/messages` request. On that request, `FastModeHook.sync_from_router()` compares the full `source_row` snapshot (covering all pricing, capability, and `scheduled_pricing` fields, including `cache_read_input_token_cost` and tiered fields), checks that every landed key still has `supports_speed is True`, and re-registers updated prices before the request is billed.
+- Starting in `v1.114.x`, LiteLLM supports `scheduled_pricing` entries on cost-map rows (for example, `gpt-6.2-sol` carries `scheduled_pricing` in the remote cost map rather than `v1.114.2`'s bundled backup), and `FastModeHook` preserves `scheduled_pricing` verbatim on cloned `anthropic/*` / `a-*` rows.
+- In `v1.114.2`, `gpt-6.3-astra` (`a-0` / `o-0`) is absent from the image's bundled `model_prices_and_context_window_backup.json` and is loaded by LiteLLM's startup background remote cost-map fetch (`BerriAI/litellm:main`). Do not enable `LITELLM_LOCAL_MODEL_COST_MAP=True`; once the remote map installs, `FastModeHook.sync_from_router()` automatically detects `gpt-6.3-astra` on the next `/v1/messages` request and registers `a-0` / `a-0-fast` fast-mode pricing.
+
+### Spend tracking and `use_spend_logs_ledger` (`v1.113.5+` / `v1.114.x`)
+
+- Since `v1.113.5` / `v1.114.0` (#58604), leaving `general_settings.use_spend_logs_ledger` unset routes ordinary Python-served requests through the in-memory spend queues flushed every `proxy_batch_write_at` (`60` seconds) rather than `LiteLLM_SpendLogDelivery`, while #55313 ensures `spend_logs_metadata_fields.exclude: [model_map_information]` continues recording spend cleanly. Keep Phase 4 case 14 (`LiteLLM_SpendLogs` verification after 60s) mandatory on every upgrade.
 
 ### Claude Code CLI `/fast` note (`Fast mode has been disabled by your organization`)
 
@@ -98,9 +106,10 @@ Before touching production, verify that the candidate LiteLLM image preserves ev
 4. `litellm.register_model(..., persist_across_reloads=True)` and `install_model_cost_map` / `adopt_model_cost_map` replay kept registrations across price reloads.
 5. `AnthropicModelInfo._get_exact_model_capability` honors `supports_speed: true` on bare `a-*` keys under `LITELLM_DROP_PARAMS=True`, and `provider_specific_entry: {"fast": 2}` bills 2x on `/v1/messages` (stream and non-stream) while honoring `usage.speed: "standard"` downgrades.
 6. Native vision routing picks `order: 1` (`supports_vision: false`) for text and `order: 2` (`supports_vision: true`) for image inputs.
-7. Every `base_model` in `configs/litellm/config.json` exists in the candidate image's bundled price catalog.
-8. Management endpoints used by `scripts/litellm/config_sync.py` (`/model/info`, `/v1/access_group`, `/config/field/update`, `/config/field/info`, credentials, router settings) remain compatible.
+7. Every `base_model` in `configs/litellm/config.json` exists in the candidate image's bundled price catalog or startup remote price map (in `v1.114.2`, `gpt-6.2-sol`, `gpt-6.1-terra`, `gpt-6-luna`, `gpt-image-2.6-flare`, and `gpt-image-2.6-sunburst` are bundled; `gpt-6.3-astra` loads via LiteLLM's startup remote cost-map fetch and `POST /reload/model_cost_map`).
+8. Management endpoints used by `scripts/litellm/config_sync.py` (`/v2/model/info`, `/model/new`, `/model/delete`, `/v1/access_group`, `/config/field/update`, `/config/field/info`, `/credentials`, `/router/settings`, `/config/update`, `/public/model_hub`, `/model_group/make_public`, `/v2/guardrails/list`, `/guardrails`) remain compatible.
 9. `ProxyConfig.load_config` with `prisma_client=None` boots `llm_router` with `disable_cooldowns=True` from `configs/litellm/bootstrap.yaml`, retains it after DB `router_settings` are applied, and allows same-value `router_settings` updates from `scripts/litellm/config_sync.py`.
+10. `litellm --config /tmp/config.yaml --validate_config` succeeds against `configs/litellm/bootstrap.yaml` + sibling `configs/litellm/tamntlib_hooks.py`.
 
 Run the runtime test suite inside the candidate image (rootless Docker maps container `--user 0:0` to the host caller UID so mode-`0600` files under `:ro` remain readable; on a rootful daemon use `--user "$(id -u):$(id -g)"` instead):
 

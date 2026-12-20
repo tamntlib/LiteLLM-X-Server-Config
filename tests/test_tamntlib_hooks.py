@@ -130,9 +130,15 @@ class TamntlibHooksRuntimeTest(unittest.TestCase):
     def setUp(self):
         import litellm
         from litellm.integrations.custom_logger import CustomLogger
+        from litellm.litellm_core_utils import get_model_cost_map as gmcm
+        from litellm.litellm_core_utils import model_cost_table as mct
 
         self.litellm = litellm
         self.CustomLogger = CustomLogger
+        self._gmcm = gmcm
+        self._mct = mct
+        self._saved_model_cost = dict(litellm.model_cost)
+        self._saved_model_cost_inputs = gmcm.model_cost_inputs.snapshot()
         self._saved_callbacks = list(litellm.callbacks)
         self._saved_success_callbacks = list(litellm.success_callback)
         self._saved_async_success_callbacks = list(litellm._async_success_callback)
@@ -153,6 +159,8 @@ class TamntlibHooksRuntimeTest(unittest.TestCase):
         self.hooks = module
 
     def tearDown(self):
+        self._gmcm.model_cost_inputs.restore(self._saved_model_cost_inputs)
+        self._mct.publish(dict(self._saved_model_cost))
         self.litellm.callbacks = self._saved_callbacks
         self.litellm.success_callback = self._saved_success_callbacks
         self.litellm._async_success_callback = self._saved_async_success_callbacks
@@ -513,6 +521,40 @@ class TamntlibHooksRuntimeTest(unittest.TestCase):
             )
             self.assertEqual(data_ws["model"], "o-1")
 
+            data_compact = asyncio.run(
+                run_pre_call(
+                    {"model": "gpt-6.2-sol", "input": "hi"},
+                    path="/v1/responses/compact",
+                    route_type="acompact_responses",
+                    user_agent="codex-tui/0.164.0",
+                )
+            )
+            self.assertEqual(data_compact["model"], "o-1")
+
+            with self.assertRaises(HTTPException) as ctx:
+                asyncio.run(
+                    run_pre_call(
+                        {"model": "gpt-6.2-sol", "input": "hi"},
+                        path="/v1/responses/compact",
+                        route_type="acompact_responses",
+                        user_agent="curl/8.0",
+                    )
+                )
+            self.assertEqual(ctx.exception.status_code, 403)
+
+            for anthropic_model, ua in (("claude-opus-5-5", "claude-cli/2.1.309"), ("a-1", "curl/8.0")):
+                with self.assertRaises(HTTPException) as ctx:
+                    asyncio.run(
+                        run_pre_call(
+                            {"model": anthropic_model, "input": "hi"},
+                            path="/v1/responses/compact",
+                            route_type="acompact_responses",
+                            user_agent=ua,
+                        )
+                    )
+                self.assertEqual(ctx.exception.status_code, 400)
+                self.assertIn("/v1/messages", str(ctx.exception.detail))
+
             with self.assertRaises(HTTPException) as ctx:
                 asyncio.run(
                     run_pre_call(
@@ -636,6 +678,15 @@ class TamntlibHooksRuntimeTest(unittest.TestCase):
             )
             assert result_crlf is not None
             self.assertEqual(result_crlf["headers"]["User-Agent"], default_ua)
+
+            result_compact = asyncio.run(
+                self.hooks.client_user_agent.async_pre_call_deployment_hook(
+                    {"proxy_server_request": {"headers": {"User-Agent": "codex-tui/0.164.0"}}},
+                    CallTypes.acompact_responses,
+                )
+            )
+            assert result_compact is not None
+            self.assertEqual(result_compact["headers"]["User-Agent"], f"codex-tui/0.164.0 {default_ua}")
 
     def test_anthropic_fast_pricing_hook_forwards_speed_and_bills_2x_without_response_speed(self):
         import json
@@ -997,7 +1048,7 @@ class TamntlibHooksRuntimeTest(unittest.TestCase):
                             "usage": {"input_tokens": 300, "output_tokens": 5},
                         }
                     ).encode()
-                elif self.path.endswith("/responses"):
+                elif self.path.endswith("/responses") or self.path.endswith("/responses/compact"):
                     body = json.dumps(
                         {
                             "id": "resp_1",
@@ -1245,6 +1296,7 @@ class TamntlibHooksRuntimeTest(unittest.TestCase):
                         ("acompletion", "/v1/chat/completions"),
                         ("aresponses", "/v1/responses"),
                         ("_aresponses_websocket", "/v1/responses"),
+                        ("acompact_responses", "/v1/responses/compact"),
                     ):
                         for client_tier in ("flex", "default", "auto", "standard", "ultrafast"):
                             d_o = await run_pre_call(
@@ -1267,6 +1319,19 @@ class TamntlibHooksRuntimeTest(unittest.TestCase):
                     self.assertEqual(d_o_extra["service_tier"], "priority")
                     self.assertEqual(d_o_extra["extra_body"], {"other": True})
 
+                    d_o_compact_extra = await run_pre_call(
+                        {
+                            "model": "alias-o-fast",
+                            "extra_body": {"service_tier": "flex", "other": True},
+                            "input": "hi",
+                        },
+                        path="/v1/responses/compact",
+                        route_type="acompact_responses",
+                    )
+                    self.assertEqual(d_o_compact_extra["model"], "o-3-lock-fast")
+                    self.assertEqual(d_o_compact_extra["service_tier"], "priority")
+                    self.assertEqual(d_o_compact_extra["extra_body"], {"other": True})
+
                     d_o_dep = await run_pre_call(
                         {"model": "dep-o-lock-fast-text", "service_tier": "flex", "messages": [{"role": "user", "content": "hi"}]},
                         path="/v1/responses",
@@ -1280,6 +1345,13 @@ class TamntlibHooksRuntimeTest(unittest.TestCase):
                         route_type="acompletion",
                     )
                     self.assertEqual(d_o_norm["service_tier"], "flex")
+
+                    d_o_compact_norm = await run_pre_call(
+                        {"model": "o-3-lock-norm", "input": "hi"},
+                        path="/v1/responses/compact",
+                        route_type="acompact_responses",
+                    )
+                    self.assertNotIn("service_tier", d_o_compact_norm)
 
                     # End-to-end router dispatch + billing checks using pre-call outputs
                     self.litellm.callbacks = [spy]
@@ -1329,12 +1401,23 @@ class TamntlibHooksRuntimeTest(unittest.TestCase):
                     )
                     self.litellm.callbacks = [spy]
                     await router.aresponses(**d_o_resp_fast_flex)
+                    # 8. /v1/responses/compact o-3-lock-norm without service_tier -> no tier injected (1x)
+                    self.litellm.callbacks = [spy]
+                    await router.acompact_responses(**d_o_compact_norm)
+                    # 9. /v1/responses/compact o-3-lock-fast with client service_tier=flex -> locked to priority (2x)
+                    d_o_compact_fast_flex = await run_pre_call(
+                        {"model": "o-3-lock-fast", "service_tier": "flex", "input": "hi"},
+                        path="/v1/responses/compact",
+                        route_type="acompact_responses",
+                    )
+                    self.litellm.callbacks = [spy]
+                    await router.acompact_responses(**d_o_compact_fast_flex)
                     await asyncio.sleep(0.5)
 
                 asyncio.run(run_all())
 
-            self.assertEqual(len(received), 7)
-            self.assertEqual(len(billed), 7)
+            self.assertEqual(len(received), 9)
+            self.assertEqual(len(billed), 9)
 
             # Anthropic upstream speed + billing
             self.assertEqual(received[0]["speed"], "standard")
@@ -1350,11 +1433,15 @@ class TamntlibHooksRuntimeTest(unittest.TestCase):
             self.assertEqual(received[4]["service_tier"], "flex")
             self.assertEqual(received[5]["service_tier"], "priority")
             self.assertEqual(received[6]["service_tier"], "priority")
+            self.assertIsNone(received[7]["service_tier"])
+            self.assertEqual(received[8]["service_tier"], "priority")
             oai_base = float(billed[3]["cost"])
             self.assertGreater(oai_base, 0.0)
             self.assertAlmostEqual(float(billed[4]["cost"]), oai_base * 0.5, places=10)
             self.assertAlmostEqual(float(billed[5]["cost"]), oai_base * 2, places=10)
             self.assertAlmostEqual(float(billed[6]["cost"]), oai_base * 2, places=10)
+            self.assertAlmostEqual(float(billed[7]["cost"]), oai_base, places=10)
+            self.assertAlmostEqual(float(billed[8]["cost"]), oai_base * 2, places=10)
         finally:
             server.shutdown()
             server.server_close()
@@ -1372,8 +1459,7 @@ class TamntlibHooksRuntimeTest(unittest.TestCase):
         from litellm.proxy import proxy_server
 
         bundled_path = Path(self.litellm.__file__).parent / "model_prices_and_context_window_backup.json"
-        bundled_bytes = bundled_path.read_bytes()
-        bundled = json.loads(bundled_bytes)
+        bundled = json.loads(bundled_path.read_bytes())
 
         router = Router(
             model_list=[
@@ -1385,14 +1471,6 @@ class TamntlibHooksRuntimeTest(unittest.TestCase):
             ]
         )
         hook = self.hooks.FastModeHook()
-        test_keys = (
-            "anthropic/gpt-6-luna",
-            "a-3-reload-test",
-            "anthropic/a-3-reload-test",
-            "a-3-bare-registry-test",
-            "anthropic/a-3-bare-registry-test",
-        )
-        saved_cost_entries = {key: self.litellm.model_cost.get(key) for key in test_keys}
 
         try:
             with patch.object(proxy_server, "llm_router", router):
@@ -1445,12 +1523,8 @@ class TamntlibHooksRuntimeTest(unittest.TestCase):
                 self.assertIn("a-3-bare-registry-test", self.litellm.model_cost)
                 self.assertEqual(bare_hook.sync_from_router(), 0)
         finally:
-            gmcm.install_model_cost_map(bundled_bytes)
-            for key, prev in saved_cost_entries.items():
-                if prev is None:
-                    self.litellm.model_cost.pop(key, None)
-                else:
-                    self.litellm.model_cost[key] = prev
+            self._gmcm.model_cost_inputs.restore(self._saved_model_cost_inputs)
+            self._mct.publish(dict(self._saved_model_cost))
 
     def test_proxy_config_boot_preserves_yaml_disable_cooldowns_across_db_reload(self):
         from fastapi import HTTPException
@@ -1518,3 +1592,195 @@ class TamntlibHooksRuntimeTest(unittest.TestCase):
             proxy_server.llm_router = saved_router
             proxy_server.proxy_config = saved_proxy_config
             proxy_server.master_key = saved_master_key
+
+    def test_router_native_vision_routing_selects_order_1_text_and_order_2_vision(self):
+        from litellm import Router
+
+        router = Router(
+            model_list=[
+                {
+                    "model_name": "a-1",
+                    "litellm_params": {"model": "anthropic/a-1", "api_key": "offline", "order": 1},
+                    "model_info": {"id": "dep-a-1-text", "supports_vision": False},
+                },
+                {
+                    "model_name": "a-1",
+                    "litellm_params": {"model": "anthropic/a-1-vision", "api_key": "offline", "order": 2},
+                    "model_info": {"id": "dep-a-1-vision", "supports_vision": True},
+                },
+                {
+                    "model_name": "a-1-fast",
+                    "litellm_params": {"model": "anthropic/a-1-fast", "api_key": "offline", "order": 1, "speed": "fast"},
+                    "model_info": {"id": "dep-a-1-fast-text", "supports_vision": False},
+                },
+                {
+                    "model_name": "a-1-fast",
+                    "litellm_params": {
+                        "model": "anthropic/a-1-vision-fast",
+                        "api_key": "offline",
+                        "order": 2,
+                        "speed": "fast",
+                    },
+                    "model_info": {"id": "dep-a-1-vision-fast", "supports_vision": True},
+                },
+                {
+                    "model_name": "o-1",
+                    "litellm_params": {"model": "openai/o-1", "api_key": "offline", "order": 1},
+                    "model_info": {"id": "dep-o-1-text", "supports_vision": False},
+                },
+                {
+                    "model_name": "o-1",
+                    "litellm_params": {"model": "openai/o-1-vision", "api_key": "offline", "order": 2},
+                    "model_info": {"id": "dep-o-1-vision", "supports_vision": True},
+                },
+            ]
+        )
+
+        text_messages = [{"role": "user", "content": "hello"}]
+        anthropic_tool_result_image = [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "content": [{"type": "image", "source": {"type": "base64", "data": "AA=="}}],
+                    }
+                ],
+            }
+        ]
+        anthropic_image = [
+            {"role": "user", "content": [{"type": "image", "source": {"type": "base64", "data": "AA=="}}]}
+        ]
+        openai_chat_image = [
+            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}
+        ]
+        openai_responses_image = [
+            {"role": "user", "content": [{"type": "input_image", "image_url": "data:image/png;base64,AA=="}]}
+        ]
+
+        self.assertEqual(
+            router.get_available_deployment(model="a-1", messages=text_messages)["litellm_params"]["model"],
+            "anthropic/a-1",
+        )
+        self.assertEqual(
+            router.get_available_deployment(model="a-1", messages=anthropic_tool_result_image)["litellm_params"]["model"],
+            "anthropic/a-1-vision",
+        )
+        self.assertEqual(
+            router.get_available_deployment(model="a-1-fast", messages=text_messages)["litellm_params"]["model"],
+            "anthropic/a-1-fast",
+        )
+        self.assertEqual(
+            router.get_available_deployment(model="a-1-fast", messages=anthropic_image)["litellm_params"]["model"],
+            "anthropic/a-1-vision-fast",
+        )
+        self.assertEqual(
+            router.get_available_deployment(model="o-1", messages=text_messages)["litellm_params"]["model"],
+            "openai/o-1",
+        )
+        self.assertEqual(
+            router.get_available_deployment(model="o-1", messages=openai_chat_image)["litellm_params"]["model"],
+            "openai/o-1-vision",
+        )
+        self.assertEqual(
+            router.get_available_deployment(model="o-1", request_kwargs={"input": openai_responses_image})[
+                "litellm_params"
+            ]["model"],
+            "openai/o-1-vision",
+        )
+
+    def test_fast_mode_hook_handles_scheduled_pricing_and_late_arriving_base_model(self):
+        import json
+        from litellm import Router
+        from litellm.litellm_core_utils import get_model_cost_map as gmcm
+        from litellm.litellm_core_utils import model_cost_table as mct
+        from litellm.proxy import proxy_server
+
+        bundled_path = Path(self.litellm.__file__).parent / "model_prices_and_context_window_backup.json"
+        bundled = json.loads(bundled_path.read_bytes())
+
+        future_schedule = [
+            {
+                "effective_at": "2099-03-01T08:00:00Z",
+                "output_cost_per_token": 9e-05,
+            }
+        ]
+        due_and_future_schedule = [
+            {
+                "effective_at": "2020-01-01T00:00:00Z",
+                "input_cost_per_token": 3.5e-06,
+            },
+            *future_schedule,
+        ]
+
+        router = Router(
+            model_list=[
+                {
+                    "model_name": "a-1-sched-test",
+                    "litellm_params": {"model": "anthropic/a-1-sched-test", "api_key": "k"},
+                    "model_info": {"id": "dep-a-sched", "base_model": "anthropic/gpt-sched-test"},
+                },
+                {
+                    "model_name": "a-0-late-test",
+                    "litellm_params": {"model": "anthropic/a-0-late-test", "api_key": "k"},
+                    "model_info": {"id": "dep-a-late", "base_model": "anthropic/gpt-late-arrival-test"},
+                },
+            ]
+        )
+        hook = self.hooks.FastModeHook()
+
+        with patch.object(proxy_server, "llm_router", router):
+            # Initial reload: gpt-sched-test carries future scheduled_pricing; gpt-late-arrival-test is absent
+            initial_catalog = dict(bundled)
+            initial_catalog["gpt-sched-test"] = {
+                **bundled["gpt-6.2-sol"],
+                "scheduled_pricing": future_schedule,
+            }
+            self.assertIsInstance(
+                gmcm.install_model_cost_map(json.dumps(initial_catalog).encode()),
+                gmcm.ModelCostMapReloaded,
+            )
+
+            self.assertGreater(hook.sync_from_router(), 0)
+            for key in ("anthropic/gpt-sched-test", "a-1-sched-test", "anthropic/a-1-sched-test"):
+                sched_row = self.litellm.model_cost[key]
+                self.assertIs(sched_row.get("supports_speed"), True)
+                self.assertEqual(sched_row.get("provider_specific_entry", {}).get("fast"), 2)
+                self.assertEqual(sched_row.get("scheduled_pricing"), future_schedule)
+            self.assertNotIn("a-0-late-test", self.litellm.model_cost)
+            self.assertEqual(hook.sync_from_router(), 0)
+
+            # Second reload: gpt-sched-test gains a due scheduled_pricing entry and gpt-late-arrival-test arrives
+            reloaded_catalog = dict(initial_catalog)
+            reloaded_catalog["gpt-sched-test"] = {
+                **bundled["gpt-6.2-sol"],
+                "scheduled_pricing": due_and_future_schedule,
+            }
+            reloaded_catalog["gpt-late-arrival-test"] = {
+                **bundled["gpt-6-luna"],
+                "input_cost_per_token": 8e-06,
+                "output_cost_per_token": 4e-05,
+            }
+            self.assertIsInstance(
+                gmcm.install_model_cost_map(json.dumps(reloaded_catalog).encode()),
+                gmcm.ModelCostMapReloaded,
+            )
+
+            # Apply due scheduled_pricing and verify FastModeHook syncs both due pricing and late-arriving model
+            mct.model_cost_version()
+            self.assertGreater(hook.sync_from_router(), 0)
+            mct.model_cost_version()
+
+            for key in ("anthropic/gpt-sched-test", "a-1-sched-test", "anthropic/a-1-sched-test"):
+                row = self.litellm.model_cost[key]
+                self.assertAlmostEqual(float(row["input_cost_per_token"]), 3.5e-06, places=12)
+                self.assertIs(row.get("supports_speed"), True)
+                self.assertEqual(row.get("provider_specific_entry", {}).get("fast"), 2)
+                self.assertEqual(row.get("scheduled_pricing"), due_and_future_schedule)
+
+            for key in ("anthropic/gpt-late-arrival-test", "a-0-late-test", "anthropic/a-0-late-test"):
+                row = self.litellm.model_cost[key]
+                self.assertIs(row.get("supports_speed"), True)
+                self.assertEqual(row.get("provider_specific_entry", {}).get("fast"), 2)
+                self.assertAlmostEqual(float(row["input_cost_per_token"]), 8e-06, places=12)
+            self.assertEqual(hook.sync_from_router(), 0)
