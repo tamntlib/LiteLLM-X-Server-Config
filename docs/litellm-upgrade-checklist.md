@@ -2,9 +2,7 @@
 
 Reference specification and operator runbook for validating new upstream LiteLLM releases (`ghcr.io/berriai/litellm:main-stable` or a pinned tag) against this repository's zero-fork deployment architecture.
 
-Baseline verified by this document:
-- Offline Phase 1 candidate verified: upstream `ghcr.io/berriai/litellm:main-stable` (`v1.114.2`, `sha256:bbd6a42197374609fba9da8ca2e4a48d96cae2c60662d94ecd4627fe3481bec3`, Python `3.13.18`), standalone callback module `configs/litellm/tamntlib_hooks.py`, and `litellm --validate_config`.
-- Last live Phases 2–4 verified baseline: upstream `ghcr.io/berriai/litellm:main-stable` (`v1.113.4`, `sha256:81d3e9bd0f7f2009b8da0fcf2c047f8b83b1dabbd040e62db613cb43ea597bed`), CLIProxyAPI v8 (`v8.1.19`), and the `service-tier-sync` plugin (`v0.2.0`). Complete Phases 2–4 below before treating `v1.114.2` as live-verified.
+Baseline verified by this document (Phase 1 offline and Phases 2–4 live verified): upstream `ghcr.io/berriai/litellm:main-stable` (`v1.114.2`, `sha256:bbd6a42197374609fba9da8ca2e4a48d96cae2c60662d94ecd4627fe3481bec3`, Python `3.13.18`), standalone callback module `configs/litellm/tamntlib_hooks.py`, CLIProxyAPI v8 (`v8.1.32`), and the `service-tier-sync` plugin (`v0.2.0`).
 
 Authoring or reading this checklist does not grant execution, sync, or deployment authority. Keep live mutations separate and explicitly authorized.
 
@@ -52,7 +50,7 @@ Defined in `configs/litellm/config.json`:
 
 ## 2. Fast-Mode Pricing, Reloads, and Client Edge Cases
 
-Baseline behaviors below were verified live on the last live-verified release (`v1.113.4`); `v1.114.x` additions were verified offline in Phase 1 and must be re-verified live in Phases 2–4 when upgrading LiteLLM or CLIProxyAPI.
+Core behaviors below were verified live against the `v1.114.2` baseline in Phases 2–4 (Phase 4 cases 1–14, including `POST /v1/responses/compact` policy gates and OpenAI alias routing up to upstream `404`). Remaining edge cases — `compact_responses` tier-locking and billing while the current upstream returns `404`, `scheduled_pricing` cloning and due-date activation, secondary-field reload diffs, late-arriving `base_model` auto-registration transitions, upstream `usage.speed: "standard"` 1x downgrades, and `/v1/chat/completions`, `_aresponses_websocket`, `ultrafast`/`flex`, and mixed-group edge cases — are covered by the Phase 1 offline runtime test suite (`tests/test_tamntlib_hooks.py`) inside the `v1.114.2` image. Re-verify both Phase 1 and Phases 2–4 whenever upgrading LiteLLM or CLIProxyAPI.
 
 ### `LITELLM_DROP_PARAMS=True` and Anthropic `/v1/messages` pricing (`a-0..a-3`, `a-*-fast`)
 
@@ -178,7 +176,7 @@ Load `$LITELLM_URL` and `$LITELLM_MASTER_KEY` from the mode-`0600` `.env` file i
 | 9 | OpenAI standard | `POST /v1/responses`, `gpt-6-luna`, `User-Agent: codex-tui/0.164.0` | `200`, `openai/o-3`, `service_tier=default` | `1x` baseline |
 | 10 | OpenAI `-fast` stream | `POST /v1/responses`, `gpt-6-luna-fast`, `stream: true`, `codex-tui` UA | `200`, `openai/o-3-fast`, `service_tier=priority` (via CPA `service-tier-sync`) | `2x` baseline |
 | 11 | OpenAI `-fast` lock | `POST /v1/responses`, `gpt-6-luna-fast`, `service_tier: "flex"`, `codex-tui` UA | `200`, `openai/o-3-fast`, `service_tier=priority` | `2x` baseline (override blocked) |
-| 12 | Policy gates | `curl/8.0` -> `claude-haiku-5-5` (`/v1/messages`); `claude-haiku-5-5` -> `/v1/chat/completions`; `gpt-6-luna` -> `/v1/messages`; `curl/8.0` -> `a-3` (`/v1/messages`, full-access key) | `403`, `400`, `400`, `200` | `0`, `0`, `0`, `1x` |
+| 12 | Policy gates | `curl/8.0` -> `claude-haiku-5-5` (`/v1/messages`); `claude-haiku-5-5` -> `/v1/chat/completions`; `gpt-6-luna` -> `/v1/messages`; `curl/8.0` -> `a-3` (`/v1/messages`, full-access key); `/v1/responses/compact`: `curl/8.0` -> `gpt-6-luna`, `claude-cli` -> `claude-haiku-5-5`, `codex-tui` -> `gpt-6-luna` | `403`, `400`, `400`, `200`; `/v1/responses/compact`: `403`, `400`, routed to `openai/o-3` (upstream `404` until upstream supports compaction, or `200` when supported) | `0`, `0`, `0`, `1x`; `/v1/responses/compact`: `0`, `0`, `0` (on `404`) or `1x` (on `200`) |
 | 13 | Price data reload | `POST /reload/model_cost_map` (admin key), then repeat case 5 | `200` reload + `200` inference | `2x` baseline (`anthropic/gpt-*` and `a-*` survive reload) |
 | 14 | Spend log persistence | Query `"LiteLLM_SpendLogs"` in PostgreSQL after `proxy_batch_write_at` (60s) | Rows present for stream and non-stream calls | Persisted `model`, `model_group`, and `spend` match exact `1x` / `2x` |
 
