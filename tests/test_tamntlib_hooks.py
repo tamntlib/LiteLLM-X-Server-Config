@@ -39,6 +39,7 @@ class TamntlibHooksContractTest(unittest.TestCase):
         self.assertNotIn("tamntlib/litellm-database", text)
         self.assertNotIn("LITELLM_VISION_MODEL_ROUTER_MODELS", text)
         self.assertIn("LITELLM_FORWARD_CLIENT_USER_AGENT", text)
+        self.assertIn("LITELLM_NO_RETRY_ERRORS", text)
         self.assertIn("source: litellm-hooks-py", text)
         self.assertIn("target: /app/tamntlib_hooks.py", text)
         self.assertIn("name: ${LITELLM_HOOKS_CONFIG_NAME:-llmproxy_litellm-hooks-py}", text)
@@ -73,6 +74,7 @@ class TamntlibHooksContractTest(unittest.TestCase):
                 "tamntlib_hooks.alias_router",
                 "tamntlib_hooks.fast_mode",
                 "tamntlib_hooks.client_user_agent",
+                "tamntlib_hooks.no_retry_errors",
             ],
         )
 
@@ -98,7 +100,7 @@ class TamntlibHooksContractTest(unittest.TestCase):
                 break
         self.assertEqual(disable_cooldowns_value, "true")
 
-    def test_hooks_module_is_cli_independent_and_exports_five_instances(self):
+    def test_hooks_module_is_cli_independent_and_exports_six_instances(self):
         tree = ast.parse(HOOKS_PATH.read_text())
         assigned = set()
         for node in tree.body:
@@ -115,6 +117,7 @@ class TamntlibHooksContractTest(unittest.TestCase):
                 "alias_router",
                 "fast_mode",
                 "client_user_agent",
+                "no_retry_errors",
             }.issubset(assigned)
         )
         self.assertNotIn("vision_router", assigned)
@@ -123,6 +126,15 @@ class TamntlibHooksContractTest(unittest.TestCase):
                 self.assertFalse(any(alias.name == "argparse" for alias in node.names))
             elif isinstance(node, ast.ImportFrom):
                 self.assertNotEqual(node.module, "argparse")
+
+    def test_litellm_config_json_disables_content_policy_fallbacks_globally(self):
+        import json
+
+        config = json.loads((ROOT / "configs" / "litellm" / "config.json").read_text())
+        self.assertEqual(
+            config.get("router_settings", {}).get("content_policy_fallbacks"),
+            [{"*": []}],
+        )
 
 
 @unittest.skipUnless(HAS_LITELLM, "requires litellm runtime (run inside ghcr.io/berriai/litellm:main-stable)")
@@ -201,6 +213,7 @@ class TamntlibHooksRuntimeTest(unittest.TestCase):
                     "AliasRouterHook",
                     "FastModeHook",
                     "ClientUserAgentHook",
+                    "NoRetryErrorHook",
                 ],
             )
             for cb in self.litellm.callbacks[1:]:
@@ -1784,3 +1797,623 @@ class TamntlibHooksRuntimeTest(unittest.TestCase):
                 self.assertEqual(row.get("provider_specific_entry", {}).get("fast"), 2)
                 self.assertAlmostEqual(float(row["input_cost_per_token"]), 8e-06, places=12)
             self.assertEqual(hook.sync_from_router(), 0)
+
+    def test_no_retry_errors_rule_parsing_defaults_override_disable_and_malformed(self):
+        parse = self.hooks._parse_no_retry_rules
+        defaults = self.hooks.DEFAULT_NO_RETRY_RULES
+
+        # Unset or blank falls back to built-in cyber_policy default rule
+        self.assertEqual(parse(None), defaults)
+        self.assertEqual(parse(""), defaults)
+        self.assertEqual(parse("   "), defaults)
+
+        # Explicit empty array disables hook rules cleanly
+        self.assertEqual(parse("[]"), ())
+
+        # Valid custom rules with status, match (lowercased), and match_regex
+        custom = parse(
+            '[{"status": 400, "match": ["XYZ_Policy"]}, {"match_regex": ["custom_block_\\\\d+"]}]'
+        )
+        self.assertEqual(len(custom), 2)
+        self.assertEqual(custom[0].status, 400)
+        self.assertEqual(custom[0].match, ("xyz_policy",))
+        self.assertIsNone(custom[1].status)
+        self.assertEqual(len(custom[1].match_regex), 1)
+        self.assertIsNotNone(custom[1].match_regex[0].search("hit custom_block_42"))
+
+        # Malformed JSON or non-array falls back safely to built-in defaults (logging at ERROR)
+        self.assertEqual(parse("{not-json"), defaults)
+        self.assertEqual(parse('{"status": 400}'), defaults)
+
+        # Invalid individual entries are skipped while valid siblings survive
+        mixed = parse(
+            "["
+            '{"status": true, "match": ["bad_bool_status"]},'
+            '{"status": 999, "match": ["bad_range_status"]},'
+            '{"status": 400},'
+            '{"status": 400, "match_regex": ["[unclosed"]},'
+            '{"status": 403, "match": ["keep_me"]}'
+            "]"
+        )
+        self.assertEqual(len(mixed), 1)
+        self.assertEqual(mixed[0].status, 403)
+        self.assertEqual(mixed[0].match, ("keep_me",))
+
+        # String HTTP status codes are tolerated by _valid_http_status (ASCII digits only)
+        self.assertEqual(self.hooks._valid_http_status("400"), 400)
+        self.assertIsNone(self.hooks._valid_http_status(True))
+        self.assertIsNone(self.hooks._valid_http_status("999"))
+        self.assertIsNone(self.hooks._valid_http_status("²"))
+
+        # Single hook instance updates its atomic cache across env transitions
+        hook = self.hooks.NoRetryErrorHook()
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("LITELLM_NO_RETRY_ERRORS", None)
+            self.assertEqual(hook._get_rules(), defaults)
+        with patch.dict(os.environ, {"LITELLM_NO_RETRY_ERRORS": ""}, clear=False):
+            self.assertEqual(hook._get_rules(), defaults)
+        with patch.dict(os.environ, {"LITELLM_NO_RETRY_ERRORS": "[]"}, clear=False):
+            self.assertEqual(hook._get_rules(), ())
+        with patch.dict(os.environ, {"LITELLM_NO_RETRY_ERRORS": "{bad"}, clear=False):
+            self.assertEqual(hook._get_rules(), defaults)
+        with patch.dict(
+            os.environ,
+            {"LITELLM_NO_RETRY_ERRORS": '[{"status": 403, "match": ["cache_ok"]}]'},
+            clear=False,
+        ):
+            cached = hook._get_rules()
+            self.assertEqual(len(cached), 1)
+            self.assertEqual(cached[0].match, ("cache_ok",))
+
+    def test_no_retry_hook_handles_unread_httpx_response_and_previous_models_fallback(self):
+        import httpx
+        import openai
+        from litellm.exceptions import APIConnectionError, InternalServerError
+
+        # 1. Unread streaming httpx.Response raises ResponseNotRead on .text; hook must still match str(exc)
+        class _UnreadStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b"chunk"
+
+        unread_resp = httpx.Response(
+            status_code=400,
+            request=httpx.Request("POST", "http://127.0.0.1/v1/responses"),
+            stream=_UnreadStream(),
+        )
+        with self.assertRaises(httpx.ResponseNotRead):
+            _ = unread_resp.text
+        api_err = openai.APIStatusError(
+            "This content was flagged for possible cybersecurity risk (cyber_policy)",
+            response=unread_resp,
+            body=None,
+        )
+        texts = self.hooks._extract_exception_texts(api_err)
+        self.assertTrue(any("cyber_policy" in t for t in texts))
+
+        hook = self.hooks.NoRetryErrorHook()
+        with patch.dict(os.environ, {"LITELLM_NO_RETRY_ERRORS": ""}, clear=False):
+            self.hooks._NO_RETRY_ABORT_BOX.set([])
+            asyncio.run(hook.async_post_call_failure_deployment_hook({}, api_err, None, 0))
+            box = self.hooks._NO_RETRY_ABORT_BOX.get()
+            self.assertIsNotNone(box)
+            self.assertEqual(len(box), 1)
+            self.assertIs(box[0], api_err)
+
+        # 2. previous_models fallback path preserves 5xx status, exception class, and original failed model
+        rules_500 = self.hooks._parse_no_retry_rules('[{"status": 500, "match": ["sse_custom_99"]}]')
+        matched, status, msg, exc_type, failed_model = self.hooks._matches_previous_model_entry(
+            {
+                "model": "openai/o-1",
+                "exception_type": "APIConnectionError",
+                "exception_string": "APIConnectionError: Upstream rejected sse_custom_99",
+            },
+            rules_500,
+        )
+        self.assertTrue(matched)
+        self.assertEqual(status, 500)
+        self.assertEqual(exc_type, "APIConnectionError")
+        self.assertEqual(failed_model, "openai/o-1")
+        rebuilt = self.hooks._build_fallback_exception(status, msg, failed_model, exc_type=exc_type)
+        self.assertIsInstance(rebuilt, APIConnectionError)
+        self.assertEqual(rebuilt.model, "openai/o-1")
+        self.assertEqual(getattr(rebuilt, "num_retries", None), 0)
+
+        # Unknown status on a status-agnostic rule defaults to 500 InternalServerError (never 400 BadRequestError)
+        rules_any = self.hooks._parse_no_retry_rules('[{"match": ["opaque_upstream_err"]}]')
+        with patch.dict(
+            os.environ,
+            {"LITELLM_NO_RETRY_ERRORS": '[{"match": ["opaque_upstream_err"]}]'},
+            clear=False,
+        ):
+            self.hooks._NO_RETRY_ABORT_BOX.set([])
+            with self.assertRaises(InternalServerError) as raised:
+                asyncio.run(
+                    hook.async_pre_call_deployment_hook(
+                        {
+                            "model": "openai/o-fallback",
+                            "litellm_metadata": {
+                                "attempted_fallbacks": 1,
+                                "previous_models": [
+                                    {
+                                        "model": "openai/o-1",
+                                        "exception_type": "CustomUnknownError",
+                                        "exception_string": "opaque_upstream_err",
+                                    },
+                                    {
+                                        "model": "openai/o-1-vision",
+                                        "exception_type": "ServiceUnavailableError",
+                                        "exception_string": "other transient error",
+                                    },
+                                ],
+                            },
+                        },
+                        "acompletion",
+                    )
+                )
+            self.assertEqual(raised.exception.status_code, 500)
+            self.assertEqual(raised.exception.model, "openai/o-1")
+            self.assertEqual(len(rules_any), 1)
+
+    def test_content_policy_fallbacks_and_no_retry_hook_runtime_behavior(self):
+        import json
+        import threading
+        import time
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from litellm import Router
+        from litellm.exceptions import (
+            APIConnectionError,
+            BadRequestError,
+            ContentPolicyViolationError,
+            InternalServerError,
+        )
+        from litellm.proxy import proxy_server
+
+        cyber_body = json.dumps(
+            {
+                "error": {
+                    "message": (
+                        "This content was flagged for possible cybersecurity risk. "
+                        "If this seems wrong, try rephrasing your request."
+                    ),
+                    "type": "invalid_request",
+                    "param": None,
+                    "code": "cyber_policy",
+                },
+                "sequence_number": 3,
+            }
+        ).encode()
+
+        claude_cyber_body = json.dumps(
+            {
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": (
+                        "This content was flagged for possible cybersecurity risk. "
+                        "If this seems wrong, try rephrasing your request."
+                    ),
+                },
+            }
+        ).encode()
+
+        xyz_body = json.dumps(
+            {
+                "error": {
+                    "message": "Custom blocked request xyz_policy",
+                    "type": "invalid_request",
+                    "code": "xyz_policy",
+                }
+            }
+        ).encode()
+
+        sse_cyber = (
+            b'event: response.created\ndata: {"type":"response.created","sequence_number":0,'
+            b'"response":{"id":"resp_1","object":"response","status":"in_progress","model":"gpt-6.1-sol","output":[]}}\n\n'
+            b'event: response.in_progress\ndata: {"type":"response.in_progress","sequence_number":1,'
+            b'"response":{"id":"resp_1","object":"response","status":"in_progress","model":"gpt-6.1-sol","output":[]}}\n\n'
+            b'event: error\ndata: {"type":"error","sequence_number":3,'
+            b'"error":{"message":"This content was flagged for possible cybersecurity risk.",'
+            b'"type":"invalid_request","param":null,"code":"cyber_policy"}}\n\n'
+        )
+
+        sse_custom_regex = (
+            b'event: response.created\ndata: {"type":"response.created","sequence_number":0,'
+            b'"response":{"id":"resp_2","object":"response","status":"in_progress","model":"gpt-6.1-sol","output":[]}}\n\n'
+            b'event: error\ndata: {"type":"error","sequence_number":3,'
+            b'"error":{"message":"Upstream rejected with sse_custom_99","type":"invalid_request","param":null,"code":"sse_custom_99"}}\n\n'
+        )
+
+        sse_chat_custom = (
+            b'data: {"error":{"message":"Upstream chat rejected chat_sse_77","type":"server_error","code":"chat_sse_77"}}\n\n'
+        )
+
+        ok_response_body = json.dumps(
+            {
+                "id": "resp_ok",
+                "object": "response",
+                "created_at": 1700000000,
+                "status": "completed",
+                "model": "o-fallback",
+                "output": [
+                    {
+                        "id": "msg_ok",
+                        "type": "message",
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "recovered", "annotations": []}],
+                    }
+                ],
+                "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+            }
+        ).encode()
+
+        calls: list[tuple[str, str, str | None]] = []
+        partial_attempts = {"count": 0}
+
+        class MockCPAHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length)
+                body = json.loads(raw.decode()) if raw else {}
+                marker = str(body.get("input") or body.get("messages") or "")
+                model = body.get("model")
+                calls.append((marker, self.path, model))
+
+                if "TAG_SSE_CYBER" in marker:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    self.wfile.write(sse_cyber)
+                    return
+                if "TAG_SSE_REGEX" in marker:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    self.wfile.write(sse_custom_regex)
+                    return
+                if "TAG_CHAT_SSE_CUSTOM" in marker:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    self.wfile.write(sse_chat_custom)
+                    return
+                if "TAG_PARTIAL_503_THEN_CYBER" in marker:
+                    partial_attempts["count"] += 1
+                    if partial_attempts["count"] == 1:
+                        self.send_response(503)
+                        self.send_header("Content-Type", "application/json")
+                        self.end_headers()
+                        self.wfile.write(
+                            json.dumps({"error": {"message": "temporary overload", "type": "server_error"}}).encode()
+                        )
+                    else:
+                        self.send_response(400)
+                        self.send_header("Content-Type", "application/json")
+                        self.end_headers()
+                        self.wfile.write(claude_cyber_body if self.path.endswith("/messages") else cyber_body)
+                    return
+                if "TAG_XYZ_400" in marker:
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(xyz_body)
+                    return
+                if "TAG_RETRY_503" in marker:
+                    if model == "o-fallback":
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.end_headers()
+                        self.wfile.write(ok_response_body)
+                    else:
+                        self.send_response(503)
+                        self.send_header("Content-Type", "application/json")
+                        self.end_headers()
+                        self.wfile.write(json.dumps({"error": {"message": "temporary overload", "type": "server_error"}}).encode())
+                    return
+
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(claude_cyber_body if self.path.endswith("/messages") else cyber_body)
+
+        server = HTTPServer(("127.0.0.1", 0), MockCPAHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{port}"
+
+        model_list = [
+            {
+                "model_name": "o-1",
+                "litellm_params": {"model": "openai/o-1", "api_base": f"{base}/v1", "api_key": "dummy", "order": 1},
+                "model_info": {"supports_vision": False},
+            },
+            {
+                "model_name": "o-1",
+                "litellm_params": {"model": "openai/o-1-vision", "api_base": f"{base}/v1", "api_key": "dummy", "order": 2},
+                "model_info": {"supports_vision": True},
+            },
+            {
+                "model_name": "o-fallback",
+                "litellm_params": {"model": "openai/o-fallback", "api_base": f"{base}/v1", "api_key": "dummy", "order": 1},
+                "model_info": {"supports_vision": False},
+            },
+            {
+                "model_name": "o-fallback",
+                "litellm_params": {"model": "openai/o-fallback-vision", "api_base": f"{base}/v1", "api_key": "dummy", "order": 2},
+                "model_info": {"supports_vision": True},
+            },
+            {
+                "model_name": "a-1",
+                "litellm_params": {"model": "anthropic/a-1", "api_base": base, "api_key": "dummy", "order": 1},
+                "model_info": {"supports_vision": False},
+            },
+            {
+                "model_name": "a-1",
+                "litellm_params": {"model": "anthropic/a-1-vision", "api_base": base, "api_key": "dummy", "order": 2},
+                "model_info": {"supports_vision": True},
+            },
+            {
+                "model_name": "a-fallback",
+                "litellm_params": {"model": "anthropic/a-fallback", "api_base": base, "api_key": "dummy", "order": 1},
+                "model_info": {"supports_vision": False},
+            },
+            {
+                "model_name": "a-fallback",
+                "litellm_params": {"model": "anthropic/a-fallback-vision", "api_base": base, "api_key": "dummy", "order": 2},
+                "model_info": {"supports_vision": True},
+            },
+        ]
+
+        def make_router():
+            return Router(
+                model_list=model_list,
+                routing_strategy="simple-shuffle",
+                num_retries=1,
+                fallbacks=[{"a-1": ["a-fallback"]}, {"o-1": ["o-fallback"]}],
+                content_policy_fallbacks=[{"*": []}],
+                cooldown_time=0.0,
+                disable_cooldowns=True,
+                enable_pre_call_checks=True,
+                enable_mid_stream_fallback_continuation=False,
+                default_litellm_params={"max_retries": 0},
+                timeout=600,
+            )
+
+        async def consume_or_raise(coro):
+            res = await coro
+            if hasattr(res, "__aiter__"):
+                async for _ in res:
+                    pass
+            return res
+
+        try:
+            hook = self.hooks.NoRetryErrorHook()
+            self.litellm.callbacks = [hook]
+            router = make_router()
+
+            # Verify ProxyConfig DB reload applies content_policy_fallbacks=[{"*": []}] cleanly
+            proxy_server.ProxyConfig._apply_router_settings(
+                router,
+                {"content_policy_fallbacks": [{"*": []}]},
+                content_policy_owned_by_config=False,
+                content_policy_rules_changed=True,
+            )
+            self.assertEqual(router.settings().content_policy_fallbacks, [{"*": []}])
+
+            # 1. Default rules (env blank): all cyber_policy paths stop after 1 upstream call
+            with patch.dict(os.environ, {"LITELLM_NO_RETRY_ERRORS": ""}, clear=False):
+                proxy_req = {"url": "/v1/messages", "headers": {}}
+
+                calls.clear()
+                with self.assertRaises(ContentPolicyViolationError) as exc_info:
+                    asyncio.run(consume_or_raise(router.aresponses(model="o-1", input="TAG_CYBER", stream=False)))
+                self.assertEqual(exc_info.exception.status_code, 400)
+                self.assertEqual([m for _, _, m in calls], ["o-1"])
+
+                calls.clear()
+                with self.assertRaises(ContentPolicyViolationError):
+                    asyncio.run(consume_or_raise(router.aresponses(model="o-1", input="TAG_SSE_CYBER", stream=True)))
+                self.assertEqual([m for _, _, m in calls], ["o-1"])
+
+                calls.clear()
+                vision_input = [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "input_text", "text": "TAG_CYBER_VIS"},
+                            {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+                        ],
+                    }
+                ]
+                with self.assertRaises(ContentPolicyViolationError):
+                    asyncio.run(consume_or_raise(router.aresponses(model="o-1", input=vision_input, stream=False)))
+                self.assertEqual([m for _, _, m in calls], ["o-1-vision"])
+
+                calls.clear()
+                with self.assertRaises(ContentPolicyViolationError):
+                    asyncio.run(
+                        consume_or_raise(
+                            router.acompletion(
+                                model="o-1",
+                                messages=[{"role": "user", "content": "TAG_CYBER_CHAT"}],
+                                stream=False,
+                            )
+                        )
+                    )
+                self.assertEqual([m for _, _, m in calls], ["o-1"])
+
+                calls.clear()
+                with self.assertRaises(BadRequestError) as anth_exc:
+                    asyncio.run(
+                        consume_or_raise(
+                            router.aanthropic_messages(
+                                model="a-1",
+                                max_tokens=16,
+                                messages=[{"role": "user", "content": "TAG_CYBER_ANTH"}],
+                                stream=False,
+                                proxy_server_request=proxy_req,
+                            )
+                        )
+                    )
+                self.assertEqual(anth_exc.exception.status_code, 400)
+                self.assertEqual([m for _, _, m in calls], ["a-1"])
+                # proxy_server_request must remain untouched and JSON-serializable
+                self.assertEqual(proxy_req, {"url": "/v1/messages", "headers": {}})
+                self.assertTrue(json.dumps(proxy_req))
+
+                calls.clear()
+                with self.assertRaises(BadRequestError):
+                    asyncio.run(
+                        consume_or_raise(
+                            router.aanthropic_messages(
+                                model="a-1",
+                                max_tokens=16,
+                                messages=[{"role": "user", "content": "TAG_CYBER_ANTH_STREAM"}],
+                                stream=True,
+                            )
+                        )
+                    )
+                self.assertEqual([m for _, _, m in calls], ["a-1"])
+
+            # 2. Custom rules via LITELLM_NO_RETRY_ERRORS block arbitrary HTTP 400 & SSE errors
+            custom_env = json.dumps(
+                [
+                    {"status": 400, "match": ["xyz_policy"]},
+                    {"match_regex": [r"sse_custom_\d+"]},
+                    {"status": 500, "match": ["chat_sse_77"]},
+                ]
+            )
+            with patch.dict(os.environ, {"LITELLM_NO_RETRY_ERRORS": custom_env}, clear=False):
+                calls.clear()
+                with self.assertRaises(BadRequestError) as xyz_exc:
+                    asyncio.run(consume_or_raise(router.aresponses(model="o-1", input="TAG_XYZ_400", stream=False)))
+                self.assertEqual(xyz_exc.exception.status_code, 400)
+                self.assertIn("xyz_policy", str(xyz_exc.exception))
+                self.assertEqual([m for _, _, m in calls], ["o-1"])
+
+                calls.clear()
+                t0 = time.monotonic()
+                with self.assertRaises(InternalServerError) as sse_exc:
+                    asyncio.run(consume_or_raise(router.aresponses(model="o-1", input="TAG_SSE_REGEX", stream=True)))
+                elapsed = time.monotonic() - t0
+                self.assertIn("sse_custom_99", str(sse_exc.exception))
+                self.assertNotIn("LiteLLM Retried", str(sse_exc.exception))
+                self.assertLess(elapsed, 1.5)
+                self.assertEqual([m for _, _, m in calls], ["o-1"])
+
+                # Chat Completions SSE with a slow earlier callback (models s3_v2 ahead of no_retry_errors)
+                class SlowEarlierCallback(self.CustomLogger):
+                    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+                        await asyncio.sleep(0.05)
+
+                self.litellm.callbacks = [SlowEarlierCallback(), hook]
+                router_race = make_router()
+                calls.clear()
+                with self.assertRaises(APIConnectionError) as chat_sse_exc:
+                    asyncio.run(
+                        consume_or_raise(
+                            router_race.acompletion(
+                                model="o-1",
+                                messages=[{"role": "user", "content": "TAG_CHAT_SSE_CUSTOM"}],
+                                stream=True,
+                            )
+                        )
+                    )
+                self.assertEqual(chat_sse_exc.exception.status_code, 500)
+                self.assertEqual([m for _, _, m in calls], ["o-1"])
+                self.litellm.callbacks = [hook]
+
+            # 2b. Partial retry sequence (503 attempt 1 -> cyber_policy 400 attempt 2) aborts before order 2 / fallback
+            with patch.dict(os.environ, {"LITELLM_NO_RETRY_ERRORS": ""}, clear=False):
+                calls.clear()
+                partial_attempts["count"] = 0
+                with self.assertRaises(BadRequestError):
+                    asyncio.run(
+                        consume_or_raise(
+                            router.aanthropic_messages(
+                                model="a-1",
+                                max_tokens=16,
+                                messages=[{"role": "user", "content": "TAG_PARTIAL_503_THEN_CYBER"}],
+                                stream=False,
+                            )
+                        )
+                    )
+                self.assertEqual([m for _, _, m in calls], ["a-1", "a-1"])
+
+            # 2c. async_pre_call_hook resets the ContextVar box cleanly at proxy request ingress
+            async def run_pre_call_hook_reset():
+                self.hooks._NO_RETRY_ABORT_BOX.set([RuntimeError("stale")])
+                out = await hook.async_pre_call_hook(None, None, {"model": "a-1"}, "anthropic_messages")
+                self.assertEqual(out, {"model": "a-1"})
+                self.assertEqual(self.hooks._NO_RETRY_ABORT_BOX.get(), [])
+
+            asyncio.run(run_pre_call_hook_reset())
+
+            # 3. Concurrent + sequential isolation: cyber_policy aborts in 1 call while 503 still falls back & succeeds
+            with patch.dict(os.environ, {"LITELLM_NO_RETRY_ERRORS": ""}, clear=False):
+                calls.clear()
+
+                async def run_concurrent_and_sequential():
+                    async def expect_cyber_fail():
+                        try:
+                            await consume_or_raise(
+                                router.aanthropic_messages(
+                                    model="a-1",
+                                    max_tokens=16,
+                                    messages=[{"role": "user", "content": "TAG_CONC_CYBER"}],
+                                    stream=False,
+                                )
+                            )
+                        except BadRequestError as err:
+                            return err
+                        return None
+
+                    async def expect_503_recover(tag: str):
+                        return await consume_or_raise(router.aresponses(model="o-1", input=tag, stream=False))
+
+                    cyber_err, recovered_conc = await asyncio.gather(
+                        expect_cyber_fail(),
+                        expect_503_recover("TAG_RETRY_503_CONC"),
+                    )
+                    # Sequential call in the SAME coroutine after a blocked error must still retry/fallback normally
+                    recovered_seq = await expect_503_recover("TAG_RETRY_503_SEQ")
+                    return cyber_err, recovered_conc, recovered_seq
+
+                cyber_err, recovered_conc, recovered_seq = asyncio.run(run_concurrent_and_sequential())
+                self.assertIsInstance(cyber_err, BadRequestError)
+                self.assertEqual(recovered_conc.output[0].content[0].text, "recovered")
+                self.assertEqual(recovered_seq.output[0].content[0].text, "recovered")
+                self.assertEqual([m for tag, _, m in calls if "TAG_CONC_CYBER" in tag], ["a-1"])
+                self.assertIn("o-fallback", [m for tag, _, m in calls if "TAG_RETRY_503_CONC" in tag])
+                self.assertIn("o-fallback", [m for tag, _, m in calls if "TAG_RETRY_503_SEQ" in tag])
+
+            # 4. Explicit "[]" disables hook rules (a-1 walks full 4 attempts; o-1 still stopped by content_policy_fallbacks)
+            with patch.dict(os.environ, {"LITELLM_NO_RETRY_ERRORS": "[]"}, clear=False):
+                calls.clear()
+                with self.assertRaises(BadRequestError):
+                    asyncio.run(
+                        consume_or_raise(
+                            router.aanthropic_messages(
+                                model="a-1",
+                                max_tokens=16,
+                                messages=[{"role": "user", "content": "TAG_DISABLED_ANTH"}],
+                                stream=False,
+                            )
+                        )
+                    )
+                self.assertEqual(
+                    [m for _, _, m in calls],
+                    ["a-1", "a-1-vision", "a-fallback", "a-fallback-vision"],
+                )
+
+                calls.clear()
+                with self.assertRaises(ContentPolicyViolationError):
+                    asyncio.run(consume_or_raise(router.aresponses(model="o-1", input="TAG_DISABLED_OAI", stream=False)))
+                self.assertEqual([m for _, _, m in calls], ["o-1"])
+        finally:
+            server.shutdown()
+            server.server_close()

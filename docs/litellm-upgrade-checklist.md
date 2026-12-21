@@ -22,6 +22,7 @@ Keep the callback order below intact. Moving a hook changes policy enforcement a
 | 4 | `tamntlib_hooks.alias_router` | Resolves `router_settings.model_group_alias` (including hidden `*` wildcard aliases) to the target model group before Router dispatch so LiteLLM `fallbacks` still fire. Precedence is exact match, then most-specific wildcard (most literal characters, fewest wildcards, declaration order), then broad wildcard. |
 | 5 | `tamntlib_hooks.fast_mode` | Registers Anthropic fast-mode pricing and `supports_speed` in `litellm.model_cost`, and locks configured `litellm_params.speed` / `litellm_params.service_tier` against client overrides. |
 | 6 | `tamntlib_hooks.client_user_agent` | Opt-in (`LITELLM_FORWARD_CLIENT_USER_AGENT=true`) request-local `User-Agent` forwarding with CRLF stripping; never mutates global `litellm.headers`. |
+| 7 | `tamntlib_hooks.no_retry_errors` | Short-circuits LiteLLM retries, `order` failovers, and `fallbacks` when an upstream error matches `LITELLM_NO_RETRY_ERRORS` (default: HTTP 400 `cyber_policy` / `possible cybersecurity risk`; `"[]"` disables; malformed JSON logs at `ERROR` and falls back to default). `match` is case-insensitive substring; `match_regex` is case-sensitive regex; omit `status` when matching non-`cyber_policy` OpenAI Responses SSE error frames (mapped to `500` by LiteLLM). Works alongside native `router_settings.content_policy_fallbacks: [{"*": []}]`. |
 
 Retired legacy components that must remain absent:
 
@@ -45,7 +46,7 @@ Defined in `configs/litellm/config.json`:
   - `anthropic-tier` (`$extends: "tier"`): sets `litellm_params.speed: "fast"` on `-fast` and `-vision-fast`.
   - `openai-tier` (`$extends: "tier"`): sets `litellm_params.service_tier: "priority"` on `-fast` and `-vision-fast`.
 - **Native vision routing:** Text and vision deployments share the same `model_name` (for example `a-1` or `a-1-fast`). LiteLLM picks `order: 1` for text-only requests and `order: 2` when image content (including Anthropic `tool_result` image blocks) is present.
-- **Fallbacks:** `a-fallback` and `o-fallback` use `variants: "base"` (no `-fast` fallback deployments). Both normal and `-fast` groups (`a-1..a-3`, `a-1-fast..a-3-fast` -> `a-fallback`; `o-1..o-3`, `o-1-fast..o-3-fast` -> `o-fallback`) fall back to standard fallback groups with `general_settings.enforce_fallback_model_access: false`.
+- **Fallbacks:** `a-fallback` and `o-fallback` use `variants: "base"` (no `-fast` fallback deployments). Both normal and `-fast` groups (`a-1..a-3`, `a-1-fast..a-3-fast` -> `a-fallback`; `o-1..o-3`, `o-1-fast..o-3-fast` -> `o-fallback`) fall back to standard fallback groups with `general_settings.enforce_fallback_model_access: false`. `router_settings.content_policy_fallbacks: [{"*": []}]` natively disables retries, `order` failovers, and cross-group fallbacks for `ContentPolicyViolationError` (such as OpenAI `cyber_policy`).
 - **Access Group `General`:** Exposes `claude-*`, `$aliases:claude-*` (all visible exact and `-fast` aliases), `gpt-*`, `$aliases:gpt-*`, `gpt-image-2.6-flare`, `gpt-image-2.6-sunburst`, and `codex-auto-review`. Full-access keys retain direct `a-*` and `o-*` access.
 
 ## 2. Fast-Mode Pricing, Reloads, and Client Edge Cases
@@ -149,11 +150,11 @@ Before authorizing a live upgrade:
 2. Read back remote state in Portainer (submission alone is not completion):
    - Service `llmproxy_litellm`: `UpdateStatus.State == completed`, container `running` and `healthy`, expected image digest, and expected content-addressed `llmproxy_litellm-config-yaml-*` and `llmproxy_litellm-hooks-py-*` mounts.
    - Verify `sha256sum /app/tamntlib_hooks.py` inside the running `llmproxy_litellm` container matches `configs/litellm/tamntlib_hooks.py`.
-   - Verify non-secret runtime environment (`LITELLM_DROP_PARAMS=True`, `LITELLM_FORWARD_CLIENT_USER_AGENT=true`, `ANTHROPIC_ONLY_MODELS`, `OPENAI_ONLY_MODELS`) without printing secret values.
+   - Verify non-secret runtime environment (`LITELLM_DROP_PARAMS=True`, `LITELLM_FORWARD_CLIENT_USER_AGENT=true`, `ANTHROPIC_ONLY_MODELS`, `OPENAI_ONLY_MODELS`, `LITELLM_NO_RETRY_ERRORS`) without printing secret values.
 3. Verify HTTP endpoints:
    - `GET $LITELLM_URL/health/liveliness` -> `200`
    - `GET $LITELLM_URL/health/readiness` -> `200` with `"db":"connected"`
-   - `GET $LITELLM_URL/router/settings` -> `disable_cooldowns: true` with `source: "config"` (and DB-owned `model_group_alias`, `fallbacks`, `cooldown_time` intact)
+   - `GET $LITELLM_URL/router/settings` -> `disable_cooldowns: true` with `source: "config"` (and DB-owned `model_group_alias`, `fallbacks`, `content_policy_fallbacks: [{"*": []}]`, `cooldown_time` intact)
 4. Sync configuration if desired state changed:
    - Run `python3 scripts/litellm/config_sync.py --dry-run` first.
    - Run `python3 scripts/litellm/config_sync.py` (with `--only` / `--force` / `--prune` only as planned), then run a non-force `python3 scripts/litellm/config_sync.py` and verify idempotency (`Created 0, Replaced 0, Deleted 0, Failed 0`).

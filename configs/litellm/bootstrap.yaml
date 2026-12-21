@@ -17,6 +17,7 @@ litellm_settings:
     - "tamntlib_hooks.alias_router"
     - "tamntlib_hooks.fast_mode"
     - "tamntlib_hooks.client_user_agent"
+    - "tamntlib_hooks.no_retry_errors"
   cold_storage_custom_logger: "s3_v2"
   s3_callback_params:
     s3_bucket_name: "os.environ/LITELLM_LOGGER_S3_BUCKET"

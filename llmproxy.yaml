@@ -27,6 +27,9 @@ services:
       ANTHROPIC_ONLY_MODELS: ${ANTHROPIC_ONLY_MODELS:-a-*,claude-*}
       OPENAI_ONLY_MODELS: ${OPENAI_ONLY_MODELS:-o-*,gpt-*}
       LITELLM_FORWARD_CLIENT_USER_AGENT: "${LITELLM_FORWARD_CLIENT_USER_AGENT:-false}"
+      # Optional JSON array of no-retry rules for tamntlib_hooks.no_retry_errors;
+      # empty uses the built-in cyber_policy default, "[]" disables hook rules.
+      LITELLM_NO_RETRY_ERRORS: "${LITELLM_NO_RETRY_ERRORS:-}"
     configs:
       - source: litellm-config-yaml
         target: /app/config.yaml
